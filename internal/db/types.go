@@ -29,6 +29,7 @@ type ColumnInfo struct {
 	IsPrimaryKey bool     `json:"isPrimaryKey"`
 	DefaultValue *string  `json:"defaultValue"`
 	EnumValues   []string `json:"enumValues,omitempty"`
+	IsArray      bool     `json:"isArray,omitempty"`
 }
 
 type IndexInfo struct {

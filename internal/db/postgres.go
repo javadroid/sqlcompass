@@ -298,7 +298,7 @@ func (d *PostgresDriver) GetTableStructure(ctx context.Context, table, schema st
 				SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder)
 				FROM pg_type t
 				JOIN pg_enum e ON t.oid = e.enumtypid
-				WHERE t.typname = c.udt_name
+				WHERE t.typname = c.udt_name OR ('_' || t.typname) = c.udt_name
 			) as enum_values
 		FROM information_schema.columns c
 		LEFT JOIN (
@@ -334,19 +334,36 @@ func (d *PostgresDriver) GetTableStructure(ctx context.Context, table, schema st
 			defaultVal = &def
 		}
 
+		isArray := strings.EqualFold(dataType, "ARRAY") || strings.HasPrefix(udtName, "_")
 		finalType := dataType
 		if dataType == "USER-DEFINED" && udtName != "" {
 			finalType = udtName
+		} else if isArray && strings.HasPrefix(udtName, "_") {
+			finalType = strings.TrimPrefix(udtName, "_") + "[]"
 		}
 
 		var enumVals []string
-		if ev, ok := r["enum_values"].([]interface{}); ok {
+		switch ev := r["enum_values"].(type) {
+		case []interface{}:
 			for _, v := range ev {
 				if s, ok := v.(string); ok {
 					enumVals = append(enumVals, s)
 				}
 			}
-		} else if strings.EqualFold(dataType, "boolean") || strings.EqualFold(dataType, "bool") {
+		case []string:
+			enumVals = ev
+		case string:
+			s := strings.Trim(ev, "{}")
+			if s != "" {
+				for _, part := range strings.Split(s, ",") {
+					part = strings.Trim(part, "\" '")
+					if part != "" {
+						enumVals = append(enumVals, part)
+					}
+				}
+			}
+		}
+		if len(enumVals) == 0 && (strings.EqualFold(dataType, "boolean") || strings.EqualFold(dataType, "bool")) {
 			enumVals = []string{"true", "false"}
 		}
 
@@ -357,6 +374,7 @@ func (d *PostgresDriver) GetTableStructure(ctx context.Context, table, schema st
 			IsPrimaryKey: isPK,
 			DefaultValue: defaultVal,
 			EnumValues:   enumVals,
+			IsArray:      isArray,
 		})
 	}
 

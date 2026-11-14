@@ -8,9 +8,12 @@ import {
   Check,
   AlertCircle,
   Sparkles,
-  FileText
+  FileText,
+  ChevronDown
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../stores/workspace.store';
+import { validateAndCoerceValue, isEnumType, isMultiSelectType } from '../../lib/type-enforcer';
+import { EnumDropdown } from './EnumDropdown';
 
 export const InsertDataModal: React.FC = () => {
   const {
@@ -29,6 +32,7 @@ export const InsertDataModal: React.FC = () => {
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [omitPk, setOmitPk] = useState<boolean>(true);
   const [statusMessage, setStatusMessage] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [activeDropdown, setActiveDropdown] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // When modal opens or initialData changes (e.g. from Clone Row / Clone Document)
@@ -167,11 +171,29 @@ export const InsertDataModal: React.FC = () => {
 
       if (mode === 'form') {
         const obj: Record<string, unknown> = {};
-        Object.entries(formData).forEach(([k, v]) => {
-          if (v.trim() !== '') {
-            obj[k] = v;
+        for (const col of structure) {
+          if (col.isPrimaryKey && omitPk) continue;
+          const rawVal = formData[col.name];
+          if (rawVal !== undefined && rawVal.trim() !== '') {
+            const validation = validateAndCoerceValue(rawVal, col);
+            if (!validation.valid) {
+              setStatusMessage({
+                text: `Validation Error for "${col.name}": ${validation.error}`,
+                isError: true
+              });
+              setIsSubmitting(false);
+              return;
+            }
+            obj[col.name] = validation.value;
+          } else if (!col.nullable && !col.defaultValue && !col.isPrimaryKey) {
+            setStatusMessage({
+              text: `Field "${col.name}" is required and cannot be empty.`,
+              isError: true
+            });
+            setIsSubmitting(false);
+            return;
           }
-        });
+        }
         dataToInsert = obj;
       } else {
         try {
@@ -366,7 +388,8 @@ export const InsertDataModal: React.FC = () => {
                 const isBool =
                   col.dataType.toLowerCase() === 'boolean' ||
                   col.dataType.toLowerCase() === 'bool';
-                const hasEnum = col.enumValues && col.enumValues.length > 0;
+                const hasEnum = Array.isArray(col.enumValues) && col.enumValues.length > 0;
+                const isMulti = isMultiSelectType(col);
                 const enumOptions = isBool ? ['true', 'false'] : col.enumValues || [];
 
                 return (
@@ -388,7 +411,42 @@ export const InsertDataModal: React.FC = () => {
                       </span>
                     </div>
 
-                    {hasEnum || isBool ? (
+                    {isMulti && (hasEnum || isBool) ? (
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveDropdown(activeDropdown === col.name ? null : col.name)
+                          }
+                          className="w-full bg-[#0c1821] border border-[#3d4f58] hover:border-[#00ed64] text-xs text-white rounded px-3 py-2 outline-none flex items-center justify-between cursor-pointer"
+                        >
+                          <span className="truncate">
+                            {formData[col.name] ? formData[col.name] : '(Select multi-values...)'}
+                          </span>
+                          <ChevronDown className="w-3.5 h-3.5 text-[#889397]" />
+                        </button>
+                        {activeDropdown === col.name && (
+                          <div className="absolute top-full left-0 mt-1 z-50">
+                            <EnumDropdown
+                              options={enumOptions}
+                              value={formData[col.name] ? formData[col.name].split(',') : []}
+                              isMultiSelect={true}
+                              nullable={col.nullable !== false}
+                              onChange={(val) => {
+                                const strVal = Array.isArray(val)
+                                  ? val.join(',')
+                                  : val === null
+                                  ? ''
+                                  : String(val);
+                                handleFormChange(col.name, strVal);
+                                setActiveDropdown(null);
+                              }}
+                              onClose={() => setActiveDropdown(null)}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    ) : hasEnum || isBool ? (
                       <select
                         value={formData[col.name] || ''}
                         onChange={(e) => handleFormChange(col.name, e.target.value)}

@@ -6,6 +6,7 @@ export interface ColumnInfo {
   defaultValue: string | null;
   comment?: string;
   enumValues?: string[];
+  isArray?: boolean;
 }
 
 export interface IndexInfo {

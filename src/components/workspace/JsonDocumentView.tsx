@@ -14,6 +14,8 @@ import {
 } from 'lucide-react';
 import { QueryResult } from '../../types/query.types';
 import { useWorkspaceStore } from '../../stores/workspace.store';
+import { validateAndCoerceValue, isEnumType, isMultiSelectType } from '../../lib/type-enforcer';
+import { EnumDropdown } from './EnumDropdown';
 
 interface JsonDocumentViewProps {
   data: QueryResult | null;
@@ -27,6 +29,7 @@ export const JsonDocumentView: React.FC<JsonDocumentViewProps> = ({ data, isLoad
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [editingDocIndex, setEditingDocIndex] = useState<number | null>(null);
   const [editingField, setEditingField] = useState<{ rowIndex: number; field: string } | null>(null);
+  const [activeDropdownField, setActiveDropdownField] = useState<string | null>(null);
   const [fieldDraftValue, setFieldDraftValue] = useState<string>('');
   const [docDraftValues, setDocDraftValues] = useState<Record<string, unknown>>({});
   const [docToDelete, setDocToDelete] = useState<Record<string, unknown> | null>(null);
@@ -63,7 +66,7 @@ export const JsonDocumentView: React.FC<JsonDocumentViewProps> = ({ data, isLoad
   };
 
   // Save single field inline edit
-  const handleSaveFieldEdit = async (row: Record<string, unknown>, field: string) => {
+  const handleSaveFieldEdit = async (row: Record<string, unknown>, field: string, overrideValue?: unknown) => {
     const pk = getPrimaryKey(row);
     if (Object.keys(pk).length === 0) {
       setStatusMessage({ text: 'Cannot update: No primary key detected for this table.', isError: true });
@@ -73,31 +76,21 @@ export const JsonDocumentView: React.FC<JsonDocumentViewProps> = ({ data, isLoad
     }
 
     const colStruct = structure.find((s) => s.name === field);
-    const isBool =
-      colStruct?.dataType.toLowerCase() === 'boolean' ||
-      colStruct?.dataType.toLowerCase() === 'bool';
-
-    let valToSave: unknown = fieldDraftValue;
-    if (isBool) {
-      valToSave = fieldDraftValue === 'true' || fieldDraftValue === 't';
-    } else if (
-      colStruct?.dataType.includes('int') ||
-      colStruct?.dataType.includes('numeric') ||
-      colStruct?.dataType.includes('float') ||
-      colStruct?.dataType.includes('double')
-    ) {
-      if (fieldDraftValue !== '' && !isNaN(Number(fieldDraftValue))) {
-        valToSave = Number(fieldDraftValue);
-      }
+    const valueToValidate = overrideValue !== undefined ? overrideValue : fieldDraftValue;
+    const validation = validateAndCoerceValue(valueToValidate, colStruct);
+    if (!validation.valid) {
+      setStatusMessage({ text: `Validation Error: ${validation.error}`, isError: true });
+      setTimeout(() => setStatusMessage(null), 4500);
+      return;
     }
 
-    const res = await updateCell(pk, field, valToSave);
+    const res = await updateCell(pk, field, validation.value);
     if (!res.success) {
       setStatusMessage({ text: `Update failed: ${res.error}`, isError: true });
     } else {
       setStatusMessage({ text: `Updated ${field} successfully!` });
+      setEditingField(null);
     }
-    setEditingField(null);
     setTimeout(() => setStatusMessage(null), 3000);
   };
 
@@ -118,32 +111,35 @@ export const JsonDocumentView: React.FC<JsonDocumentViewProps> = ({ data, isLoad
       return;
     }
 
-    let hasError = false;
+    // Pre-validate all changes
+    const validatedUpdates: { col: string; value: unknown }[] = [];
     for (const [col, newVal] of Object.entries(docDraftValues)) {
       if (newVal !== originalRow[col]) {
         const colStruct = structure.find((s) => s.name === col);
-        const isBool =
-          colStruct?.dataType.toLowerCase() === 'boolean' ||
-          colStruct?.dataType.toLowerCase() === 'bool';
-
-        let valToSave: unknown = newVal;
-        if (isBool) {
-          valToSave = newVal === 'true' || newVal === true;
+        const validation = validateAndCoerceValue(newVal, colStruct);
+        if (!validation.valid) {
+          setStatusMessage({ text: `Validation failed on "${col}": ${validation.error}`, isError: true });
+          setTimeout(() => setStatusMessage(null), 4500);
+          return;
         }
+        validatedUpdates.push({ col, value: validation.value });
+      }
+    }
 
-        const res = await updateCell(pk, col, valToSave);
-        if (!res.success) {
-          setStatusMessage({ text: `Update failed on ${col}: ${res.error}`, isError: true });
-          hasError = true;
-          break;
-        }
+    let hasError = false;
+    for (const update of validatedUpdates) {
+      const res = await updateCell(pk, update.col, update.value);
+      if (!res.success) {
+        setStatusMessage({ text: `Update failed on ${update.col}: ${res.error}`, isError: true });
+        hasError = true;
+        break;
       }
     }
 
     if (!hasError) {
       setStatusMessage({ text: 'Document updated successfully!' });
+      setEditingDocIndex(null);
     }
-    setEditingDocIndex(null);
     setTimeout(() => setStatusMessage(null), 3000);
   };
 
@@ -328,6 +324,8 @@ export const JsonDocumentView: React.FC<JsonDocumentViewProps> = ({ data, isLoad
                     ? ['true', 'false']
                     : colStruct?.enumValues || [];
 
+                  const isMulti = isMultiSelectType(colStruct);
+
                   return (
                     <div
                       key={key}
@@ -346,25 +344,49 @@ export const JsonDocumentView: React.FC<JsonDocumentViewProps> = ({ data, isLoad
                       {/* Value Display or Edit */}
                       {isDocEditing ? (
                         // Document Edit Mode
-                        <div className="flex-1 max-w-md">
+                        <div className="flex-1 max-w-md relative">
                           {hasEnum || isBool ? (
-                            <select
-                              value={String(docDraftValues[key] ?? '')}
-                              onChange={(e) =>
-                                setDocDraftValues({
-                                  ...docDraftValues,
-                                  [key]: e.target.value
-                                })
-                              }
-                              className="bg-[#0c1821] border border-[#3d4f58] focus:border-[#00ed64] text-xs text-white rounded px-2 py-1 outline-none w-full cursor-pointer"
-                            >
-                              <option value="">null</option>
-                              {enumOptions.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setActiveDropdownField(
+                                    activeDropdownField === `${idx}-${key}` ? null : `${idx}-${key}`
+                                  )
+                                }
+                                className="bg-[#0c1821] border border-[#3d4f58] hover:border-[#00ed64] text-xs text-white rounded px-2.5 py-1.5 outline-none w-full text-left flex items-center justify-between cursor-pointer"
+                              >
+                                <span className="truncate">
+                                  {docDraftValues[key] === null || docDraftValues[key] === undefined ? (
+                                    <span className="text-[#5c6c75] italic">null</span>
+                                  ) : Array.isArray(docDraftValues[key]) ? (
+                                    (docDraftValues[key] as string[]).join(', ') || '(empty)'
+                                  ) : (
+                                    String(docDraftValues[key])
+                                  )}
+                                </span>
+                                <ChevronDown className="w-3.5 h-3.5 text-[#889397] flex-shrink-0" />
+                              </button>
+
+                              {activeDropdownField === `${idx}-${key}` && (
+                                <div className="absolute top-full left-0 mt-1 z-50">
+                                  <EnumDropdown
+                                    options={enumOptions}
+                                    value={docDraftValues[key]}
+                                    isMultiSelect={isMulti}
+                                    nullable={colStruct?.nullable !== false}
+                                    onChange={(newVal) => {
+                                      setDocDraftValues({
+                                        ...docDraftValues,
+                                        [key]: newVal
+                                      });
+                                      setActiveDropdownField(null);
+                                    }}
+                                    onClose={() => setActiveDropdownField(null)}
+                                  />
+                                </div>
+                              )}
+                            </div>
                           ) : (
                             <input
                               type="text"
@@ -381,48 +403,49 @@ export const JsonDocumentView: React.FC<JsonDocumentViewProps> = ({ data, isLoad
                         </div>
                       ) : isFieldEditing ? (
                         // Single-Field Inline Edit Mode
-                        <div className="flex items-center gap-1.5 flex-1 max-w-md">
+                        <div className="flex items-center gap-1.5 flex-1 max-w-md relative">
                           {hasEnum || isBool ? (
-                            <select
-                              value={fieldDraftValue}
-                              onChange={(e) => setFieldDraftValue(e.target.value)}
-                              className="bg-[#0c1821] border border-[#00ed64] text-xs text-white rounded px-2 py-1 outline-none flex-1 cursor-pointer"
-                              autoFocus
-                            >
-                              <option value="">null</option>
-                              {enumOptions.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
+                            <div className="flex-1">
+                              <EnumDropdown
+                                options={enumOptions}
+                                value={fieldDraftValue}
+                                isMultiSelect={isMulti}
+                                nullable={colStruct?.nullable !== false}
+                                onChange={(selectedVal) => {
+                                  handleSaveFieldEdit(row, key, selectedVal);
+                                }}
+                                onClose={() => setEditingField(null)}
+                              />
+                            </div>
                           ) : (
-                            <input
-                              type="text"
-                              value={fieldDraftValue}
-                              onChange={(e) => setFieldDraftValue(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') handleSaveFieldEdit(row, key);
-                                if (e.key === 'Escape') setEditingField(null);
-                              }}
-                              className="bg-[#0c1821] border border-[#00ed64] text-xs text-white rounded px-2 py-1 outline-none flex-1 font-mono"
-                              autoFocus
-                            />
+                            <>
+                              <input
+                                type="text"
+                                value={fieldDraftValue}
+                                onChange={(e) => setFieldDraftValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleSaveFieldEdit(row, key);
+                                  if (e.key === 'Escape') setEditingField(null);
+                                }}
+                                className="bg-[#0c1821] border border-[#00ed64] text-xs text-white rounded px-2 py-1 outline-none flex-1 font-mono"
+                                autoFocus
+                              />
+                              <button
+                                onClick={() => handleSaveFieldEdit(row, key)}
+                                className="p-1 bg-[#00ed64] hover:bg-[#00c853] text-[#001e2b] rounded transition-colors"
+                                title="Save"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => setEditingField(null)}
+                                className="p-1 bg-[#253746] hover:bg-[#2f4354] text-[#889397] rounded transition-colors"
+                                title="Cancel"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </>
                           )}
-                          <button
-                            onClick={() => handleSaveFieldEdit(row, key)}
-                            className="p-1 bg-[#00ed64] hover:bg-[#00c853] text-[#001e2b] rounded transition-colors"
-                            title="Save"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => setEditingField(null)}
-                            className="p-1 bg-[#253746] hover:bg-[#2f4354] text-[#889397] rounded transition-colors"
-                            title="Cancel"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
                         </div>
                       ) : (
                         // Normal Field Display (Double-click to edit)

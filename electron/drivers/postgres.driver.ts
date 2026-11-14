@@ -196,7 +196,7 @@ export class PostgresDriver extends BaseDriver {
           SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder)
           FROM pg_type t
           JOIN pg_enum e ON t.oid = e.enumtypid
-          WHERE t.typname = c.udt_name
+          WHERE t.typname = c.udt_name OR ('_' || t.typname) = c.udt_name
         ) as enum_values
       FROM information_schema.columns c
       LEFT JOIN (
@@ -216,6 +216,7 @@ export class PostgresDriver extends BaseDriver {
     const res = await this.executeQuery(sql, [table, schema]);
     return res.rows.map((r) => {
       const isBool = String(r.data_type).toLowerCase() === 'boolean' || String(r.data_type).toLowerCase() === 'bool';
+      const isArray = String(r.data_type).toLowerCase() === 'array' || (r.udt_name && String(r.udt_name).startsWith('_'));
       let enumValues: string[] | undefined = undefined;
 
       if (r.enum_values && Array.isArray(r.enum_values)) {
@@ -224,13 +225,19 @@ export class PostgresDriver extends BaseDriver {
         enumValues = ['true', 'false'];
       }
 
+      let dataType = String(r.data_type) === 'USER-DEFINED' ? String(r.udt_name) : String(r.data_type);
+      if (isArray && r.udt_name && String(r.udt_name).startsWith('_')) {
+        dataType = String(r.udt_name).slice(1) + '[]';
+      }
+
       return {
         name: String(r.column_name),
-        dataType: String(r.data_type) === 'USER-DEFINED' ? String(r.udt_name) : String(r.data_type),
+        dataType,
         nullable: String(r.is_nullable).toUpperCase() === 'YES',
         isPrimaryKey: Boolean(r.is_primary_key),
         defaultValue: r.column_default ? String(r.column_default) : null,
-        enumValues
+        enumValues,
+        isArray
       };
     });
   }

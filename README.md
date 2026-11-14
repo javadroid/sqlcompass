@@ -5,12 +5,34 @@
   <h3>A modern MongoDB Compass-styled GUI for PostgreSQL, MySQL, and SQLite</h3>
   <p><strong>Connection-string first • Document & Table views • Multi-mode data transfer & sync • Foreign Key constraint bypass toggle</strong></p>
 
+  <p align="center">
+    <a href="https://github.com/javadroid/sqlcompass/releases/latest">
+      <img src="https://img.shields.io/badge/Download-Windows%20Installer%20(.exe)-00ED64?style=for-the-badge&logo=windows&logoColor=001E2B" alt="Download Windows Installer" />
+    </a>
+    <a href="https://github.com/javadroid/sqlcompass/releases/latest">
+      <img src="https://img.shields.io/badge/Download-Portable%20(.exe)-0498EC?style=for-the-badge&logo=windows&logoColor=white" alt="Download Portable" />
+    </a>
+  </p>
+
   [![License: MIT](https://img.shields.io/badge/License-MIT-00ED64.svg?style=flat-square)](LICENSE)
   [![Electron](https://img.shields.io/badge/Electron-33.x-001E2B?style=flat-square&logo=electron)](https://www.electronjs.org/)
   [![React](https://img.shields.io/badge/React-18.x-00ED64?style=flat-square&logo=react)](https://react.dev/)
   [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-0498EC?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
   [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-889397?style=flat-square&logo=windows)](https://github.com/javadroid/sqlcompass/releases)
 </div>
+
+---
+
+## 📥 Download SQLCompass (Windows x64)
+
+Get the latest release for Windows 10 and 11:
+
+| Package Type | Architecture | File Size | Features | Direct Download |
+| :--- | :--- | :--- | :--- | :--- |
+| 🪟 **Setup Installer** | `x64` | ~92 MB | **Recommended.** Desktop & Start Menu shortcuts, custom Compass icon, and clean uninstaller. | [**Download Installer (.exe)**](https://github.com/javadroid/sqlcompass/releases/download/v1.0.0/SQLCompass-Setup-1.0.0.exe) |
+| ⚡ **Portable Executable** | `x64` | ~82 MB | Zero installation required. Run directly from USB or any folder without administrator rights. | [**Download Portable (.exe)**](https://github.com/javadroid/sqlcompass/releases/download/v1.0.0/SQLCompass-1.0.0.exe) |
+
+> 📦 *All releases and release notes are also available on the [GitHub Releases page](https://github.com/javadroid/sqlcompass/releases).*
 
 ---
 

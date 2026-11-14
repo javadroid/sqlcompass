@@ -35,6 +35,12 @@ interface WorkspaceState {
     newValue: unknown
   ) => Promise<{ success: boolean; error?: string }>;
   deleteRow: (primaryKey: Record<string, unknown>) => Promise<{ success: boolean; error?: string }>;
+  deleteRows: (primaryKeys: Record<string, unknown>[]) => Promise<{ success: boolean; error?: string }>;
+  batchUpdateCell: (
+    primaryKeys: Record<string, unknown>[],
+    column: string,
+    newValue: unknown
+  ) => Promise<{ success: boolean; error?: string }>;
   insertRow: (rowData: Record<string, unknown>) => Promise<{ success: boolean; inserted?: Record<string, unknown>; error?: string }>;
   insertRows: (rows: Record<string, unknown>[]) => Promise<{ success: boolean; count: number; error?: string }>;
 
@@ -195,6 +201,54 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         get().runFilterQuery();
       }
       return res;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { success: false, error: msg };
+    }
+  },
+
+  deleteRows: async (primaryKeys) => {
+    const { activeTable } = get();
+    if (!activeTable) return { success: false, error: 'No active table' };
+
+    try {
+      for (const pk of primaryKeys) {
+        const res = await sqlCompass.deleteRow(
+          activeTable.name,
+          activeTable.schema,
+          pk
+        );
+        if (!res.success) {
+          return res;
+        }
+      }
+      get().runFilterQuery();
+      return { success: true };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { success: false, error: msg };
+    }
+  },
+
+  batchUpdateCell: async (primaryKeys, column, newValue) => {
+    const { activeTable } = get();
+    if (!activeTable) return { success: false, error: 'No active table' };
+
+    try {
+      for (const pk of primaryKeys) {
+        const res = await sqlCompass.updateRow(
+          activeTable.name,
+          activeTable.schema,
+          pk,
+          column,
+          newValue
+        );
+        if (!res.success) {
+          return res;
+        }
+      }
+      get().runFilterQuery();
+      return { success: true };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return { success: false, error: msg };

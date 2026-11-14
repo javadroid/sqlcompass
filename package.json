@@ -13,7 +13,8 @@
     "package": "npm run build && electron-builder --win",
     "package:installer": "npm run build && electron-builder --win nsis",
     "package:portable": "npm run build && electron-builder --win portable",
-    "package:dir": "npm run build && electron-builder --win --dir"
+    "package:dir": "npm run build && electron-builder --win --dir",
+    "build:go": "electron-vite build && go build -ldflags=\"-s -w -H windowsgui\" -o SQLCompass-go.exe ."
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",

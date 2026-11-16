@@ -57,6 +57,12 @@ func (h *ApiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	switch action {
+	case "setActiveTab":
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": true,
+		})
+		return
+
 	case "parseConnectionString":
 		uri := ""
 		if len(parsedBody) > 0 {

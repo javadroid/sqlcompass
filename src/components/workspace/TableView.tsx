@@ -92,7 +92,7 @@ export const TableView: React.FC<TableViewProps> = ({ data, isLoading }) => {
     const validation = validateAndCoerceValue(params.newValue, colStruct);
     if (!validation.valid) {
       // Revert cell in UI
-      params.node.setDataValue(colName, params.oldValue);
+      params.node?.setDataValue(colName, params.oldValue);
       setStatusMessage({ text: `Validation Error: ${validation.error}`, isError: true });
       setTimeout(() => setStatusMessage(null), 4500);
       return;
@@ -100,12 +100,12 @@ export const TableView: React.FC<TableViewProps> = ({ data, isLoading }) => {
 
     const valToSave = validation.value;
     if (valToSave !== params.newValue) {
-      params.node.setDataValue(colName, valToSave);
+      params.node?.setDataValue(colName, valToSave);
     }
 
     const res = await updateCell(pk, colName, valToSave);
     if (!res.success) {
-      params.node.setDataValue(colName, params.oldValue);
+      params.node?.setDataValue(colName, params.oldValue);
       setStatusMessage({ text: `Update failed: ${res.error}`, isError: true });
       setTimeout(() => setStatusMessage(null), 4000);
     } else {

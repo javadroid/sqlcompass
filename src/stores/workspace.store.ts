@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { TableInfo, ColumnInfo, IndexInfo, ForeignKeyInfo } from '../types/schema.types';
 import { QueryResult, QueryFilterParams } from '../types/query.types';
 import { sqlCompass } from '../lib/electron-api';
+import { useTabStore } from './tab.store';
 
 export type WorkspaceTab = 'data' | 'query' | 'structure' | 'indexes' | 'foreign-keys';
 export type ViewMode = 'table' | 'json' | 'card';
@@ -129,6 +130,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         foreignKeys,
         isLoadingData: false
       });
+      useTabStore.getState().syncFromStores();
     } catch (err) {
       console.error('Failed to load table details:', err);
       set({ isLoadingData: false });

@@ -7,31 +7,33 @@ console.log('[SQLCompass Preload] Loading preload script in process:', process.t
 
 const api = {
   parseConnectionString: (uri: string) => ipcRenderer.invoke('db:parse-connection-string', uri),
-  connect: (config: string | ConnectionConfig) => ipcRenderer.invoke('db:connect', config),
-  disconnect: () => ipcRenderer.invoke('db:disconnect'),
+  setActiveTab: (tabId: string) => ipcRenderer.invoke('db:set-active-tab', tabId),
+  connect: (config: string | ConnectionConfig, tabId?: string) => ipcRenderer.invoke('db:connect', config, tabId),
+  disconnect: (tabId?: string) => ipcRenderer.invoke('db:disconnect', tabId),
   testConnection: (config: string | ConnectionConfig) => ipcRenderer.invoke('db:test', config),
-  query: (sql: string, params?: unknown[]) => ipcRenderer.invoke('db:query', sql, params),
+  query: (sql: string, params?: unknown[], tabId?: string) => ipcRenderer.invoke('db:query', sql, params, tabId),
   
-  getDatabases: () => ipcRenderer.invoke('db:get-databases'),
-  getSchemas: () => ipcRenderer.invoke('db:get-schemas'),
-  getTables: (schema: string) => ipcRenderer.invoke('db:get-tables', schema),
-  getTableData: (params: QueryFilterParams) => ipcRenderer.invoke('db:get-table-data', params),
-  getTableStructure: (table: string, schema: string) => ipcRenderer.invoke('db:get-table-structure', table, schema),
-  getIndexes: (table: string, schema: string) => ipcRenderer.invoke('db:get-indexes', table, schema),
-  getForeignKeys: (table: string, schema: string) => ipcRenderer.invoke('db:get-foreign-keys', table, schema),
+  getDatabases: (tabId?: string) => ipcRenderer.invoke('db:get-databases', tabId),
+  getSchemas: (tabId?: string) => ipcRenderer.invoke('db:get-schemas', tabId),
+  getTables: (schema: string, tabId?: string) => ipcRenderer.invoke('db:get-tables', schema, tabId),
+  getTableData: (params: QueryFilterParams, tabId?: string) => ipcRenderer.invoke('db:get-table-data', params, tabId),
+  getTableStructure: (table: string, schema: string, tabId?: string) => ipcRenderer.invoke('db:get-table-structure', table, schema, tabId),
+  getIndexes: (table: string, schema: string, tabId?: string) => ipcRenderer.invoke('db:get-indexes', table, schema, tabId),
+  getForeignKeys: (table: string, schema: string, tabId?: string) => ipcRenderer.invoke('db:get-foreign-keys', table, schema, tabId),
   updateRow: (
     table: string,
     schema: string,
     primaryKey: Record<string, unknown>,
     column: string,
-    newValue: unknown
-  ) => ipcRenderer.invoke('db:update-row', table, schema, primaryKey, column, newValue),
-  deleteRow: (table: string, schema: string, primaryKey: Record<string, unknown>) =>
-    ipcRenderer.invoke('db:delete-row', table, schema, primaryKey),
-  insertRow: (table: string, schema: string, rowData: Record<string, unknown>) =>
-    ipcRenderer.invoke('db:insert-row', table, schema, rowData),
-  insertRows: (table: string, schema: string, rows: Record<string, unknown>[]) =>
-    ipcRenderer.invoke('db:insert-rows', table, schema, rows),
+    newValue: unknown,
+    tabId?: string
+  ) => ipcRenderer.invoke('db:update-row', table, schema, primaryKey, column, newValue, tabId),
+  deleteRow: (table: string, schema: string, primaryKey: Record<string, unknown>, tabId?: string) =>
+    ipcRenderer.invoke('db:delete-row', table, schema, primaryKey, tabId),
+  insertRow: (table: string, schema: string, rowData: Record<string, unknown>, tabId?: string) =>
+    ipcRenderer.invoke('db:insert-row', table, schema, rowData, tabId),
+  insertRows: (table: string, schema: string, rows: Record<string, unknown>[], tabId?: string) =>
+    ipcRenderer.invoke('db:insert-rows', table, schema, rows, tabId),
 
   listSavedConnections: () => ipcRenderer.invoke('db:list-saved'),
   saveConnection: (conn: SavedConnection) => ipcRenderer.invoke('db:save-connection', conn),

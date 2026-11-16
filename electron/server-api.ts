@@ -4,8 +4,16 @@ import { BaseDriver } from './drivers/base.driver';
 import { parseConnectionString } from './services/connection-parser';
 import { ConnectionStore } from './services/connection-store';
 
-let activeDriver: BaseDriver | null = null;
+const drivers = new Map<string, BaseDriver>();
+let activeTabId = 'default';
 const store = new ConnectionStore();
+
+function getDriver(tabId?: string): BaseDriver | null {
+  if (tabId && drivers.has(tabId)) {
+    return drivers.get(tabId)!;
+  }
+  return drivers.get(activeTabId) || null;
+}
 
 export async function handleHttpApi(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const url = req.url || '';
@@ -42,13 +50,20 @@ export async function handleHttpApi(req: IncomingMessage, res: ServerResponse): 
         return true;
       }
 
+      case 'setActiveTab': {
+        const tabId = String(parsedBody[0] || 'default');
+        activeTabId = tabId;
+        res.end(JSON.stringify({ success: true, activeTabId }));
+        return true;
+      }
+
       case 'testConnection': {
         const input = parsedBody[0] as string;
         const config = typeof input === 'string' ? parseConnectionString(input) : input;
         const temp = new PostgresDriver();
         await temp.connect(config);
         const testRes = await temp.testConnection();
-        await temp.disconnect();
+        await temp.disconnect().catch(() => {});
         res.end(JSON.stringify(testRes));
         return true;
       }
@@ -56,12 +71,21 @@ export async function handleHttpApi(req: IncomingMessage, res: ServerResponse): 
       case 'connect': {
         const input = parsedBody[0] as string;
         const config = typeof input === 'string' ? parseConnectionString(input) : input;
-        if (activeDriver) {
-          await activeDriver.disconnect();
+        const tabId = (parsedBody[1] as string) || activeTabId || 'default';
+
+        const existing = drivers.get(tabId);
+        if (existing) {
+          await existing.disconnect().catch(() => {});
+          drivers.delete(tabId);
         }
-        activeDriver = new PostgresDriver();
-        await activeDriver.connect(config);
-        const testRes = await activeDriver.testConnection();
+
+        const newDriver = new PostgresDriver();
+        await newDriver.connect(config);
+        const testRes = await newDriver.testConnection();
+
+        drivers.set(tabId, newDriver);
+        activeTabId = tabId;
+
         res.end(
           JSON.stringify({
             success: testRes.success,
@@ -75,136 +99,162 @@ export async function handleHttpApi(req: IncomingMessage, res: ServerResponse): 
       }
 
       case 'disconnect': {
-        if (activeDriver) {
-          await activeDriver.disconnect();
-          activeDriver = null;
+        const tabId = (parsedBody[0] as string) || activeTabId;
+        const driver = drivers.get(tabId);
+        if (driver) {
+          await driver.disconnect().catch(() => {});
+          drivers.delete(tabId);
         }
         res.end(JSON.stringify({ success: true }));
         return true;
       }
 
       case 'query': {
-        if (!activeDriver) throw new Error('Database is not connected');
+        const tabId = (parsedBody[2] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) throw new Error('Database is not connected');
         const sql = String(parsedBody[0] || '');
         const params = (parsedBody[1] as unknown[]) || [];
-        const result = await activeDriver.executeQuery(sql, params);
+        const result = await driver.executeQuery(sql, params);
         res.end(JSON.stringify(result));
         return true;
       }
 
       case 'getDatabases': {
-        if (!activeDriver) {
+        const tabId = (parsedBody[0] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) {
           res.end(JSON.stringify([]));
           return true;
         }
-        const dbs = await activeDriver.getDatabases();
+        const dbs = await driver.getDatabases();
         res.end(JSON.stringify(dbs));
         return true;
       }
 
       case 'getSchemas': {
-        if (!activeDriver) {
+        const tabId = (parsedBody[0] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) {
           res.end(JSON.stringify([]));
           return true;
         }
-        const schemas = await activeDriver.getSchemas();
+        const schemas = await driver.getSchemas();
         res.end(JSON.stringify(schemas));
         return true;
       }
 
       case 'getTables': {
-        if (!activeDriver) {
+        const schema = String(parsedBody[0] || 'public');
+        const tabId = (parsedBody[1] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) {
           res.end(JSON.stringify([]));
           return true;
         }
-        const schema = String(parsedBody[0] || 'public');
-        const tables = await activeDriver.getTables(schema);
+        const tables = await driver.getTables(schema);
         res.end(JSON.stringify(tables));
         return true;
       }
 
       case 'getTableData': {
-        if (!activeDriver) throw new Error('Database is not connected');
         const params = parsedBody[0] as any;
-        const data = await activeDriver.getTableData(params);
+        const tabId = (parsedBody[1] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) throw new Error('Database is not connected');
+        const data = await driver.getTableData(params);
         res.end(JSON.stringify(data));
         return true;
       }
 
       case 'getTableStructure': {
-        if (!activeDriver) {
+        const table = String(parsedBody[0]);
+        const schema = String(parsedBody[1] || 'public');
+        const tabId = (parsedBody[2] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) {
           res.end(JSON.stringify([]));
           return true;
         }
-        const table = String(parsedBody[0]);
-        const schema = String(parsedBody[1] || 'public');
-        const structure = await activeDriver.getTableStructure(table, schema);
+        const structure = await driver.getTableStructure(table, schema);
         res.end(JSON.stringify(structure));
         return true;
       }
 
       case 'getIndexes': {
-        if (!activeDriver) {
+        const table = String(parsedBody[0]);
+        const schema = String(parsedBody[1] || 'public');
+        const tabId = (parsedBody[2] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) {
           res.end(JSON.stringify([]));
           return true;
         }
-        const table = String(parsedBody[0]);
-        const schema = String(parsedBody[1] || 'public');
-        const indexes = await activeDriver.getIndexes(table, schema);
+        const indexes = await driver.getIndexes(table, schema);
         res.end(JSON.stringify(indexes));
         return true;
       }
 
       case 'getForeignKeys': {
-        if (!activeDriver) {
+        const table = String(parsedBody[0]);
+        const schema = String(parsedBody[1] || 'public');
+        const tabId = (parsedBody[2] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) {
           res.end(JSON.stringify([]));
           return true;
         }
-        const table = String(parsedBody[0]);
-        const schema = String(parsedBody[1] || 'public');
-        const fks = await activeDriver.getForeignKeys(table, schema);
+        const fks = await driver.getForeignKeys(table, schema);
         res.end(JSON.stringify(fks));
         return true;
       }
 
       case 'updateRow': {
-        if (!activeDriver) throw new Error('Database is not connected');
         const table = String(parsedBody[0]);
         const schema = String(parsedBody[1] || 'public');
         const primaryKey = (parsedBody[2] as Record<string, unknown>) || {};
         const column = String(parsedBody[3]);
         const newValue = parsedBody[4];
-        const result = await activeDriver.updateRow(table, schema, primaryKey, column, newValue);
+        const tabId = (parsedBody[5] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) throw new Error('Database is not connected');
+        const result = await driver.updateRow(table, schema, primaryKey, column, newValue);
         res.end(JSON.stringify(result));
         return true;
       }
 
       case 'deleteRow': {
-        if (!activeDriver) throw new Error('Database is not connected');
         const table = String(parsedBody[0]);
         const schema = String(parsedBody[1] || 'public');
         const primaryKey = (parsedBody[2] as Record<string, unknown>) || {};
-        const result = await activeDriver.deleteRow(table, schema, primaryKey);
+        const tabId = (parsedBody[3] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) throw new Error('Database is not connected');
+        const result = await driver.deleteRow(table, schema, primaryKey);
         res.end(JSON.stringify(result));
         return true;
       }
 
       case 'insertRow': {
-        if (!activeDriver) throw new Error('Database is not connected');
         const table = String(parsedBody[0]);
         const schema = String(parsedBody[1] || 'public');
         const rowData = (parsedBody[2] as Record<string, unknown>) || {};
-        const result = await activeDriver.insertRow(table, schema, rowData);
+        const tabId = (parsedBody[3] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) throw new Error('Database is not connected');
+        const result = await driver.insertRow(table, schema, rowData);
         res.end(JSON.stringify(result));
         return true;
       }
 
       case 'insertRows': {
-        if (!activeDriver) throw new Error('Database is not connected');
         const table = String(parsedBody[0]);
         const schema = String(parsedBody[1] || 'public');
         const rows = (parsedBody[2] as Record<string, unknown>[]) || [];
-        const result = await activeDriver.insertRows(table, schema, rows);
+        const tabId = (parsedBody[3] as string) || undefined;
+        const driver = getDriver(tabId);
+        if (!driver) throw new Error('Database is not connected');
+        const result = await driver.insertRows(table, schema, rows);
         res.end(JSON.stringify(result));
         return true;
       }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Database,
   Table as TableIcon,
@@ -12,10 +12,12 @@ import {
   Trash2,
   AlertOctagon,
   Eye,
-  Sliders
+  Sliders,
+  ExternalLink
 } from 'lucide-react';
 import { useConnectionStore } from '../../stores/connection.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
+import { useTabStore } from '../../stores/tab.store';
 import { useTransferStore } from '../../stores/transfer.store';
 import { TableInfo } from '../../types/schema.types';
 
@@ -29,12 +31,14 @@ export const Sidebar: React.FC = () => {
   const { status, activeSchema, schemas, setActiveSchema, disconnect } = useConnectionStore();
   const { tables, activeTable, selectTable, selectTab, toggleConsole, loadTables, runRawQuery } =
     useWorkspaceStore();
+  const { openTableInNewTab } = useTabStore();
   const { openTransfer } = useTransferStore();
   const [searchTerm, setSearchTerm] = useState('');
   const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(null);
   const [confirmDrop, setConfirmDrop] = useState<{ table: TableInfo; action: 'drop' | 'truncate' } | null>(null);
   const [renameModal, setRenameModal] = useState<{ table: TableInfo; newName: string } | null>(null);
   const [tableInfoModal, setTableInfoModal] = useState<TableInfo | null>(null);
+  const clickTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   useEffect(() => {
     if (activeSchema) {
@@ -45,6 +49,27 @@ export const Sidebar: React.FC = () => {
   const filteredTables = tables.filter((t) =>
     t.name.toLowerCase().includes(searchTerm.toLowerCase())
   );
+
+  const handleTableClick = (tbl: TableInfo) => {
+    if (clickTimerRef.current) {
+      clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+    clickTimerRef.current = setTimeout(() => {
+      selectTable(tbl);
+      clickTimerRef.current = null;
+    }, 200);
+  };
+
+  const handleTableDoubleClick = (tbl: TableInfo, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (clickTimerRef.current) {
+      clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+    openTableInNewTab(tbl);
+  };
 
   const handleContextMenu = (e: React.MouseEvent, table: TableInfo) => {
     e.preventDefault();
@@ -181,8 +206,10 @@ export const Sidebar: React.FC = () => {
               return (
                 <button
                   key={tbl.name}
-                  onClick={() => selectTable(tbl)}
+                  onClick={() => handleTableClick(tbl)}
+                  onDoubleClick={(e) => handleTableDoubleClick(tbl, e)}
                   onContextMenu={(e) => handleContextMenu(e, tbl)}
+                  title="Click to view, double-click to open in new tab"
                   className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs text-left transition-colors ${
                     isSelected
                       ? 'bg-[#1c2d38] text-white font-medium border-l-2 border-[#00ed64]'
@@ -220,6 +247,17 @@ export const Sidebar: React.FC = () => {
           <div className="px-3 py-1.5 text-[11px] font-bold text-[#00ed64] font-mono border-b border-[#21313c] truncate">
             {contextMenu.table.schema}.{contextMenu.table.name}
           </div>
+
+          <button
+            onClick={() => {
+              openTableInNewTab(contextMenu.table);
+              setContextMenu(null);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-[#253746] text-[#e8edeb] flex items-center gap-2"
+          >
+            <ExternalLink className="w-3.5 h-3.5 text-[#00ed64]" />
+            <span>Open in New Tab</span>
+          </button>
 
           <button
             onClick={() => {

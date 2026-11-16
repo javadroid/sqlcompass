@@ -7,30 +7,46 @@ import { ConnectionConfig, SavedConnection } from '../../src/types/connection.ty
 import { QueryFilterParams } from '../../src/types/query.types';
 
 export function registerConnectionIPC() {
-  let activeDriver: BaseDriver | null = null;
+  const drivers = new Map<string, BaseDriver>();
+  let activeTabId = 'default';
   const store = new ConnectionStore();
+
+  const getDriver = (tabId?: string): BaseDriver | null => {
+    if (tabId && drivers.has(tabId)) {
+      return drivers.get(tabId)!;
+    }
+    return drivers.get(activeTabId) || null;
+  };
 
   ipcMain.handle('db:parse-connection-string', (_, uri: string) => {
     return parseConnectionString(uri);
   });
 
-  ipcMain.handle('db:connect', async (_, configInput: string | ConnectionConfig) => {
+  ipcMain.handle('db:set-active-tab', (_, tabId: string) => {
+    if (tabId) {
+      activeTabId = tabId;
+    }
+    return { success: true, activeTabId };
+  });
+
+  ipcMain.handle('db:connect', async (_, configInput: string | ConnectionConfig, tabId?: string) => {
     try {
       const config = typeof configInput === 'string' ? parseConnectionString(configInput) : configInput;
+      const targetTabId = tabId || activeTabId || 'default';
 
-      if (activeDriver) {
-        await activeDriver.disconnect();
+      // Disconnect existing driver for this tab if already open
+      const existing = drivers.get(targetTabId);
+      if (existing) {
+        await existing.disconnect().catch(() => {});
+        drivers.delete(targetTabId);
       }
 
-      if (config.type === 'postgresql') {
-        activeDriver = new PostgresDriver();
-      } else {
-        // Fallback for Phase 1
-        activeDriver = new PostgresDriver();
-      }
+      const driver = new PostgresDriver();
+      await driver.connect(config);
+      const test = await driver.testConnection();
 
-      await activeDriver.connect(config);
-      const test = await activeDriver.testConnection();
+      drivers.set(targetTabId, driver);
+      activeTabId = targetTabId;
 
       return {
         success: test.success,
@@ -45,10 +61,12 @@ export function registerConnectionIPC() {
     }
   });
 
-  ipcMain.handle('db:disconnect', async () => {
-    if (activeDriver) {
-      await activeDriver.disconnect();
-      activeDriver = null;
+  ipcMain.handle('db:disconnect', async (_, tabId?: string) => {
+    const targetTabId = tabId || activeTabId;
+    const driver = drivers.get(targetTabId);
+    if (driver) {
+      await driver.disconnect().catch(() => {});
+      drivers.delete(targetTabId);
     }
     return { success: true };
   });
@@ -59,7 +77,7 @@ export function registerConnectionIPC() {
       const tempDriver = new PostgresDriver();
       await tempDriver.connect(config);
       const res = await tempDriver.testConnection();
-      await tempDriver.disconnect();
+      await tempDriver.disconnect().catch(() => {});
       return res;
     } catch (err: unknown) {
       const errorMsg = err instanceof Error ? err.message : String(err);
@@ -67,46 +85,54 @@ export function registerConnectionIPC() {
     }
   });
 
-  ipcMain.handle('db:query', async (_, sql: string, params: unknown[] = []) => {
-    if (!activeDriver) {
+  ipcMain.handle('db:query', async (_, sql: string, params: unknown[] = [], tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) {
       throw new Error('Database is not connected');
     }
-    return activeDriver.executeQuery(sql, params);
+    return driver.executeQuery(sql, params);
   });
 
-  ipcMain.handle('db:get-databases', async () => {
-    if (!activeDriver) return [];
-    return activeDriver.getDatabases();
+  ipcMain.handle('db:get-databases', async (_, tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) return [];
+    return driver.getDatabases();
   });
 
-  ipcMain.handle('db:get-schemas', async () => {
-    if (!activeDriver) return [];
-    return activeDriver.getSchemas();
+  ipcMain.handle('db:get-schemas', async (_, tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) return [];
+    return driver.getSchemas();
   });
 
-  ipcMain.handle('db:get-tables', async (_, schema: string) => {
-    if (!activeDriver) return [];
-    return activeDriver.getTables(schema);
+  ipcMain.handle('db:get-tables', async (_, schema: string, tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) return [];
+    return driver.getTables(schema);
   });
 
-  ipcMain.handle('db:get-table-data', async (_, params: QueryFilterParams) => {
-    if (!activeDriver) throw new Error('Database is not connected');
-    return activeDriver.getTableData(params);
+  ipcMain.handle('db:get-table-data', async (_, params: QueryFilterParams, tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) throw new Error('Database is not connected');
+    return driver.getTableData(params);
   });
 
-  ipcMain.handle('db:get-table-structure', async (_, table: string, schema: string) => {
-    if (!activeDriver) return [];
-    return activeDriver.getTableStructure(table, schema);
+  ipcMain.handle('db:get-table-structure', async (_, table: string, schema: string, tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) return [];
+    return driver.getTableStructure(table, schema);
   });
 
-  ipcMain.handle('db:get-indexes', async (_, table: string, schema: string) => {
-    if (!activeDriver) return [];
-    return activeDriver.getIndexes(table, schema);
+  ipcMain.handle('db:get-indexes', async (_, table: string, schema: string, tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) return [];
+    return driver.getIndexes(table, schema);
   });
 
-  ipcMain.handle('db:get-foreign-keys', async (_, table: string, schema: string) => {
-    if (!activeDriver) return [];
-    return activeDriver.getForeignKeys(table, schema);
+  ipcMain.handle('db:get-foreign-keys', async (_, table: string, schema: string, tabId?: string) => {
+    const driver = getDriver(tabId);
+    if (!driver) return [];
+    return driver.getForeignKeys(table, schema);
   });
 
   ipcMain.handle(
@@ -117,34 +143,39 @@ export function registerConnectionIPC() {
       schema: string,
       primaryKey: Record<string, unknown>,
       column: string,
-      newValue: unknown
+      newValue: unknown,
+      tabId?: string
     ) => {
-      if (!activeDriver) throw new Error('Database is not connected');
-      return activeDriver.updateRow(table, schema, primaryKey, column, newValue);
+      const driver = getDriver(tabId);
+      if (!driver) throw new Error('Database is not connected');
+      return driver.updateRow(table, schema, primaryKey, column, newValue);
     }
   );
 
   ipcMain.handle(
     'db:delete-row',
-    async (_, table: string, schema: string, primaryKey: Record<string, unknown>) => {
-      if (!activeDriver) throw new Error('Database is not connected');
-      return activeDriver.deleteRow(table, schema, primaryKey);
+    async (_, table: string, schema: string, primaryKey: Record<string, unknown>, tabId?: string) => {
+      const driver = getDriver(tabId);
+      if (!driver) throw new Error('Database is not connected');
+      return driver.deleteRow(table, schema, primaryKey);
     }
   );
 
   ipcMain.handle(
     'db:insert-row',
-    async (_, table: string, schema: string, rowData: Record<string, unknown>) => {
-      if (!activeDriver) throw new Error('Database is not connected');
-      return activeDriver.insertRow(table, schema, rowData);
+    async (_, table: string, schema: string, rowData: Record<string, unknown>, tabId?: string) => {
+      const driver = getDriver(tabId);
+      if (!driver) throw new Error('Database is not connected');
+      return driver.insertRow(table, schema, rowData);
     }
   );
 
   ipcMain.handle(
     'db:insert-rows',
-    async (_, table: string, schema: string, rows: Record<string, unknown>[]) => {
-      if (!activeDriver) throw new Error('Database is not connected');
-      return activeDriver.insertRows(table, schema, rows);
+    async (_, table: string, schema: string, rows: Record<string, unknown>[], tabId?: string) => {
+      const driver = getDriver(tabId);
+      if (!driver) throw new Error('Database is not connected');
+      return driver.insertRows(table, schema, rows);
     }
   );
 

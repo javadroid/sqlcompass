@@ -23,7 +23,7 @@ export const EnumCellEditor: React.FC<CustomCellEditorProps<any, any, any>> = (p
     isPopup() {
       return true;
     }
-  });
+  } as any);
 
   const handleChange = (newVal: string | string[] | null) => {
     setCurrentValue(newVal);

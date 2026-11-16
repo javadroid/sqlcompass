@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { SavedConnection, ConnectionConfig, ConnectionStatus, EnvironmentTag } from '../types/connection.types';
 import { sqlCompass } from '../lib/electron-api';
+import { useTabStore } from './tab.store';
 
 interface ConnectionMeta {
   name?: string;
@@ -47,7 +48,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connect: async (configInput, meta) => {
     set({ isLoading: true });
     try {
-      const res = await sqlCompass.connect(configInput);
+      const activeTabId = useTabStore.getState().activeTabId;
+      const res = await sqlCompass.connect(configInput, activeTabId);
       if (res.success) {
         const uri = typeof configInput === 'string' ? configInput : configInput.connectionString;
         const normUri = uri.trim().toLowerCase();
@@ -84,8 +86,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         };
 
         const [schemas, databases] = await Promise.all([
-          sqlCompass.getSchemas().catch(() => ['public']),
-          sqlCompass.getDatabases().catch(() => [])
+          sqlCompass.getSchemas(activeTabId).catch(() => ['public']),
+          sqlCompass.getDatabases(activeTabId).catch(() => [])
         ]);
 
         set({
@@ -105,12 +107,16 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         // Also add or update in saved connections (safely deduplicated)
         await get().saveConnection(activeConn);
 
+        // Sync with Tab Store
+        useTabStore.getState().syncFromStores();
+
         return true;
       } else {
         set({
           status: { isConnected: false, error: res.error },
           isLoading: false
         });
+        useTabStore.getState().syncFromStores();
         return false;
       }
     } catch (err: unknown) {
@@ -119,18 +125,21 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         status: { isConnected: false, error: msg },
         isLoading: false
       });
+      useTabStore.getState().syncFromStores();
       return false;
     }
   },
 
   disconnect: async () => {
-    await sqlCompass.disconnect();
+    const activeTabId = useTabStore.getState().activeTabId;
+    await sqlCompass.disconnect(activeTabId);
     set({
       status: { isConnected: false },
       activeSchema: 'public',
       databases: [],
       schemas: []
     });
+    useTabStore.getState().syncFromStores();
   },
 
   setActiveSchema: (schema) => set({ activeSchema: schema }),

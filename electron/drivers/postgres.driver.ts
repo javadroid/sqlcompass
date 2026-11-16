@@ -216,7 +216,7 @@ export class PostgresDriver extends BaseDriver {
     const res = await this.executeQuery(sql, [table, schema]);
     return res.rows.map((r) => {
       const isBool = String(r.data_type).toLowerCase() === 'boolean' || String(r.data_type).toLowerCase() === 'bool';
-      const isArray = String(r.data_type).toLowerCase() === 'array' || (r.udt_name && String(r.udt_name).startsWith('_'));
+      const isArray = Boolean(String(r.data_type).toLowerCase() === 'array' || (r.udt_name && String(r.udt_name).startsWith('_')));
       let enumValues: string[] | undefined = undefined;
 
       if (r.enum_values && Array.isArray(r.enum_values)) {

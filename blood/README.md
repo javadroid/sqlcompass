@@ -17,7 +17,8 @@ A full native Windows desktop rebuild of **SQLCompass** written in [Blood](https
 - **MongoDB-Style JSON WHERE Filter**: Filter rows with JSON objects by default (e.g. `{"status": "active", "age": {"$gte": 18}}`, `$ne`, `$in`, `$nin`, `$like`, `$ilike`, `$regex`, `$is_null`, `$exists`, `$and`, `$or`, `$not`), with inline validation errors, compiled SQL preview, and a one-click **Switch to SQL / JSON** toggle.
 - **Multi-Row Selection & Bulk Actions**: Checkboxes across Table/JSON/Cards views, **Shift+Click** range selection, select-all/clear, **Batch Edit Column**, and **Delete Selected** over a single DB connection.
 - **Right-Click Context Menus**: Native Win32 right-click menus on tabs, sidebar tables, data rows, and saved connection cards (dismiss via click outside or `Esc`).
-- **Single-Connection Batching & Loading Feedback**: Connecting, switching schemas, loading tables, and bulk operations each reuse a single `pg.Conn`; a top **Loading** banner and status bar indicator paint immediately before queries run (with Connect/Test buttons disabled while busy).
+- **Non-Blocking Background DB Worker**: All PostgreSQL network I/O runs on a dedicated OS thread (`std.tasks.PoolTasks` + `std.sync.Channel`) with a persistent 2-slot LRU `pg.Conn` cache and automatic reconnect on stale sockets — keeping the Win32 UI responsive with an animated **Loading** banner (never "(Not Responding)").
+- **Fast `pg_catalog` & Multi-Statement Batching**: Metadata, structure, and foreign-key queries hit `pg_catalog` directly instead of slow `information_schema` views; connect/table loads batch queries into single `simple_query` round-trips, and **Indexes** / **Foreign Keys** lazy-load when opened.
 - **Query Bar & Pagination**: `FILTER (JSON)` / `WHERE (SQL)`, `SELECT`, `ORDER BY`, `LIMIT`, `OFFSET`, `Find`, `Reset`, `Prev`/`Next`.
 - **CRUD & Dump/Sync**: Insert Row, Edit Row, Duplicate Row, Delete Row, Batch Edit/Delete, Truncate/Drop Table (with confirmation modals), and cross-database **Dump & Sync** transfer modal (Append, Full Replace, Sync, optional FK bypass).
 
@@ -67,7 +68,8 @@ powershell -ExecutionPolicy Bypass -File ..\scripts\embed-win-icon.ps1 -ExePath 
 | `theme.blood` | LeafyGreen dark palette, badge colors, env tag helpers, UI styles |
 | `models.blood` | JSON/DB/UI structs, tab lifecycle, `Msg` enum |
 | `store.blood` | Saved connections JSON persistence, dedupe, search & sort |
-| `pg_client.blood` | Pure SQL builders, JSON formatting, single-connection batched `pkg/pg` ops & transfer |
+| `pg_client.blood` | Pure SQL builders, `pg_catalog` fast queries, multi-statement batching & transfer |
+| `db_worker.blood` | Dedicated background OS worker thread + persistent 2-slot LRU `pg.Conn` cache |
 | `json_filter.blood` | MongoDB-style JSON WHERE filter compiler for PostgreSQL |
 | `win_icon.c` / `win_icon.blood` | Win32 taskbar/titlebar icon & `WM_RBUTTONUP` right-click hook |
 | `ui_chrome.blood` | Title bar, multi-DB tab bar, bottom status bar |

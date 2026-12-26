@@ -246,3 +246,66 @@ test "context menu state opens, renders, and closes cleanly" {
     assert !s.context_menu.open
     let _ = close_other_or_close
 }
+
+test "pg_catalog metadata builders avoid slow information_schema views" {
+    let sch_sql = build_schemas_sql()
+    assert sch_sql.contains("pg_catalog.pg_namespace")
+    assert !sch_sql.contains("information_schema")
+
+    let st_sql = build_structure_sql("public", "users")
+    assert st_sql.contains("pg_catalog.pg_attribute")
+    assert !st_sql.contains("information_schema")
+
+    let fk_sql = build_foreign_keys_sql("public", "orders")
+    assert fk_sql.contains("pg_catalog.pg_constraint")
+    assert !fk_sql.contains("information_schema")
+}
+
+test "find_tab_index_by_id tracks tabs across switches and closes" {
+    let s = AppState.new([])
+    let id0 = s.tabs[0].id
+    let _ = s.create_tab()
+    let id1 = s.tabs[1].id
+    let _ = s.create_tab()
+    let id2 = s.tabs[2].id
+    assert s.find_tab_index_by_id(id0) == .Some(0u64)
+    assert s.find_tab_index_by_id(id1) == .Some(1u64)
+    assert s.find_tab_index_by_id(id2) == .Some(2u64)
+    s.close_tab(1u64)
+    assert s.find_tab_index_by_id(id1) == .None
+    assert s.find_tab_index_by_id(id2) == .Some(1u64)
+}
+
+test "background db_worker_loop handles requests off-thread and exits cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let req_ch = std.sync.Channel.unbounded<WorkerReq>()
+        defer req_ch.release()
+        let req_sink = req_ch.sink()
+        defer req_sink.release()
+        let resp_ch = std.sync.Channel.unbounded<WorkerResp>()
+        defer resp_ch.release()
+        let resp_sink = resp_ch.sink()
+        defer resp_sink.release()
+
+        scope {
+            let worker = fork { db_worker_loop(req_ch, resp_sink) }
+            defer {
+                req_ch.close()
+                let _ = worker.join()
+            }
+            let sent = req_sink.try_send(WorkerReq {
+                job_id: 42u64
+                tab_id: 7u64
+                kind: .TestConn { uri: "not-a-valid-uri" }
+            })
+            assert sent is .Ok(_)
+            let resp = resp_ch.recv()?
+            assert resp.job_id == 42u64
+            assert resp.tab_id == 7u64
+            match resp.kind {
+                .TestConnDone(r) => assert !r.ok
+                _ => assert false
+            }
+        }
+    }
+}

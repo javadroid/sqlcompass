@@ -107,8 +107,31 @@ pub fn sanitize_pg_uri(uri: str) -> str {
     }
 }
 
-priv fn parse_pg_config(uri: str) -> pg.Config fails { pg.Error } {
+pub fn parse_pg_config(uri: str) -> pg.Config fails { pg.Error } {
     pg.Config.from_url(sanitize_pg_uri(uri))?
+}
+
+pub fn is_pg_transport_error(e: pg.Error) -> bool {
+    match e {
+        .Io(_) | .Closed | .Tls(_) | .Protocol(_) => true
+        _ => false
+    }
+}
+
+pub fn build_schemas_sql() -> str {
+    "SELECT nspname AS schema_name FROM pg_catalog.pg_namespace WHERE nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast%' ORDER BY CASE WHEN nspname = 'public' THEN 0 ELSE 1 END, nspname ASC;"
+}
+
+pub fn build_structure_sql(schema: str, table: str) -> str {
+    let s_lit = quote_literal(schema)
+    let t_lit = quote_literal(table)
+    "SELECT a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, t.typname AS udt_name, CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS column_default, CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_index ix WHERE ix.indrelid = c.oid AND ix.indisprimary AND a.attnum = ANY(ix.indkey)) THEN 'true' ELSE 'false' END AS is_primary_key, CASE WHEN t.typtype = 'e' THEN (SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder) FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid) ELSE NULL END AS enum_values FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE n.nspname = $s_lit AND c.relname = $t_lit AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum;"
+}
+
+pub fn build_foreign_keys_sql(schema: str, table: str) -> str {
+    let s_lit = quote_literal(schema)
+    let t_lit = quote_literal(table)
+    "SELECT con.conname AS constraint_name, att.attname AS column_name, fc.relname AS foreign_table, fatt.attname AS foreign_column_name FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid JOIN LATERAL unnest(con.conkey, con.confkey) AS cols(attnum, fattnum) ON true JOIN pg_catalog.pg_attribute att ON att.attrelid = c.oid AND att.attnum = cols.attnum JOIN pg_catalog.pg_attribute fatt ON fatt.attrelid = fc.oid AND fatt.attnum = cols.fattnum WHERE con.contype = 'f' AND n.nspname = $s_lit AND c.relname = $t_lit ORDER BY con.conname;"
 }
 
 pub fn apply_uri_options(uri: str, ssl_mode: str, timeout_sec: str) -> str {
@@ -396,6 +419,105 @@ pub struct BatchResult {
     pub error: str = ""
 }
 
+priv fn parse_tables_result(res: QueryResult, schema: str) -> Vec<TableInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<TableInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "table_name") ?? ""
+        if name.len() == 0u64 { continue }
+        let rows_str = cell_text_at(res, i, "estimated_rows") ?? "0"
+        let rc = std.num.parse_i64(rows_str) ?? 0i64
+        if rc < 0i64 { rc = 0i64 }
+        let size = cell_text_at(res, i, "total_size") ?? "0 kB"
+        out.push(TableInfo { name, schema: schema.clone(), row_count: rc, total_size: size })
+    }
+    out
+}
+
+priv fn parse_structure_result(res: QueryResult) -> Vec<ColumnInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<ColumnInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "column_name") ?? ""
+        let dt = cell_text_at(res, i, "data_type") ?? "text"
+        let udt = cell_text_at(res, i, "udt_name") ?? ""
+        let nullable_s = std.text.upper(cell_text_at(res, i, "is_nullable") ?? "YES")
+        let pk_s = std.text.lower(cell_text_at(res, i, "is_primary_key") ?? "false")
+        let def_val = cell_text_at(res, i, "column_default")
+        let enum_raw = cell_text_at(res, i, "enum_values") ?? ""
+        let final_dt = dt.clone()
+        let is_arr = udt.starts_with("_") || final_dt.ends_with("[]")
+        let enums = parse_pg_array_text(enum_raw)
+        if enums.len() == 0u64 && (std.text.lower(final_dt) == "boolean" || std.text.lower(final_dt) == "bool") {
+            enums = ["true", "false"]
+        }
+        out.push(ColumnInfo {
+            name
+            data_type: final_dt
+            nullable: nullable_s == "YES"
+            is_primary_key: pk_s == "true" || pk_s == "t"
+            default_value: def_val
+            enum_values: move enums
+            is_array: is_arr
+        })
+    }
+    out
+}
+
+priv fn parse_indexes_result(res: QueryResult) -> Vec<IndexInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<IndexInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "index_name") ?? ""
+        let uniq = (cell_text_at(res, i, "is_unique") ?? "false") == "true"
+        let prim = (cell_text_at(res, i, "is_primary") ?? "false") == "true"
+        let cols = cell_text_at(res, i, "column_names") ?? ""
+        out.push(IndexInfo { name, columns: cols, is_unique: uniq, is_primary: prim })
+    }
+    out
+}
+
+priv fn parse_foreign_keys_result(res: QueryResult) -> Vec<ForeignKeyInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<ForeignKeyInfo> = []
+    for i in 0u64..res.row_count {
+        out.push(ForeignKeyInfo {
+            constraint_name: cell_text_at(res, i, "constraint_name") ?? ""
+            column_name: cell_text_at(res, i, "column_name") ?? ""
+            foreign_table: cell_text_at(res, i, "foreign_table") ?? ""
+            foreign_column_name: cell_text_at(res, i, "foreign_column_name") ?? ""
+        })
+    }
+    out
+}
+
+pub fn query_sql_checked_on(mut conn: pg.Conn, sql: str) -> QueryResult
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let start = std.perf.now_ns()
+    let res = try { conn.simple_query(sql)? } catch {
+        e => {
+            if is_pg_transport_error(e) {
+                fail e
+            }
+            return QueryResult {
+                execution_time_ms: (std.perf.now_ns() - start) / 1_000_000u64
+                query: sql.clone()
+                error: pg_error_message(e)
+            }
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    if res.len() == 0u64 {
+        return QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+    match res.get_view(res.len() - 1u64) {
+        .Some(r) => convert_pg_result(r.clone(), sql, elapsed)
+        .None => QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+}
+
 priv fn query_sql_on(mut conn: pg.Conn, sql: str) -> QueryResult
     needs { std.sys.Net, std.sys.Poll }
 {
@@ -417,97 +539,94 @@ priv fn query_sql_on(mut conn: pg.Conn, sql: str) -> QueryResult
     }
 }
 
-priv fn query_tables_on(mut conn: pg.Conn, schema: str) -> Vec<TableInfo>
+pub fn query_tables_on(mut conn: pg.Conn, schema: str) -> Vec<TableInfo>
     needs { std.sys.Net, std.sys.Poll }
 {
     let sch = if schema.trim().len() == 0u64 { "public" } else { schema.trim() }
     let sql = "SELECT c.relname AS table_name, n.nspname AS table_schema, c.reltuples::bigint AS estimated_rows, pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${quote_literal(sch)} AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC;"
-    let res = query_sql_on(mut conn, sql)
-    if res.error.len() > 0u64 { return [] }
-    let out: Vec<TableInfo> = []
-    for i in 0u64..res.row_count {
-        let name = cell_text_at(res, i, "table_name") ?? ""
-        if name.len() == 0u64 { continue }
-        let rows_str = cell_text_at(res, i, "estimated_rows") ?? "0"
-        let rc = std.num.parse_i64(rows_str) ?? 0i64
-        if rc < 0i64 { rc = 0i64 }
-        let size = cell_text_at(res, i, "total_size") ?? "0 kB"
-        out.push(TableInfo { name, schema: sch.clone(), row_count: rc, total_size: size })
-    }
-    out
+    parse_tables_result(query_sql_on(mut conn, sql), sch)
+}
+
+pub fn query_tables_checked_on(mut conn: pg.Conn, schema: str) -> Vec<TableInfo>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let sch = if schema.trim().len() == 0u64 { "public" } else { schema.trim() }
+    let sql = "SELECT c.relname AS table_name, n.nspname AS table_schema, c.reltuples::bigint AS estimated_rows, pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${quote_literal(sch)} AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC;"
+    let res = query_sql_checked_on(mut conn, sql)?
+    parse_tables_result(res, sch)
 }
 
 priv fn query_structure_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<ColumnInfo>
     needs { std.sys.Net, std.sys.Poll }
 {
-    let s_lit = quote_literal(schema)
-    let t_lit = quote_literal(table)
-    let sql = "SELECT c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default, CASE WHEN pk.column_name IS NOT NULL THEN 'true' ELSE 'false' END AS is_primary_key, (SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder) FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid WHERE t.typname = c.udt_name OR ('_' || t.typname) = c.udt_name) AS enum_values FROM information_schema.columns c LEFT JOIN (SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = $t_lit AND tc.table_schema = $s_lit) pk ON pk.column_name = c.column_name WHERE c.table_name = $t_lit AND c.table_schema = $s_lit ORDER BY c.ordinal_position;"
-    let res = query_sql_on(mut conn, sql)
-    if res.error.len() > 0u64 { return [] }
-    let out: Vec<ColumnInfo> = []
-    for i in 0u64..res.row_count {
-        let name = cell_text_at(res, i, "column_name") ?? ""
-        let dt = cell_text_at(res, i, "data_type") ?? "text"
-        let udt = cell_text_at(res, i, "udt_name") ?? ""
-        let nullable_s = std.text.upper(cell_text_at(res, i, "is_nullable") ?? "YES")
-        let pk_s = std.text.lower(cell_text_at(res, i, "is_primary_key") ?? "false")
-        let def_val = cell_text_at(res, i, "column_default")
-        let enum_raw = cell_text_at(res, i, "enum_values") ?? ""
-        let is_arr = std.text.upper(dt) == "ARRAY" || udt.starts_with("_")
-        let final_dt = if dt == "USER-DEFINED" && udt.len() > 0u64 { udt.clone() }
-            else if is_arr && udt.starts_with("_") { "${udt[1u64..]}[]" }
-            else { dt.clone() }
-        let enums = parse_pg_array_text(enum_raw)
-        if enums.len() == 0u64 && (std.text.lower(dt) == "boolean" || std.text.lower(dt) == "bool") {
-            enums = ["true", "false"]
-        }
-        out.push(ColumnInfo {
-            name
-            data_type: final_dt
-            nullable: nullable_s == "YES"
-            is_primary_key: pk_s == "true" || pk_s == "t"
-            default_value: def_val
-            enum_values: move enums
-            is_array: is_arr
-        })
-    }
-    out
+    parse_structure_result(query_sql_on(mut conn, build_structure_sql(schema, table)))
 }
 
-priv fn query_indexes_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<IndexInfo>
+pub fn query_indexes_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<IndexInfo>
     needs { std.sys.Net, std.sys.Poll }
 {
     let sql = "SELECT i.relname AS index_name, CASE WHEN ix.indisunique THEN 'true' ELSE 'false' END AS is_unique, CASE WHEN ix.indisprimary THEN 'true' ELSE 'false' END AS is_primary, string_agg(a.attname, ', ' ORDER BY array_position(ix.indkey, a.attnum)) AS column_names FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_index ix ON ix.indrelid = t.oid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) WHERE t.relname = ${quote_literal(table)} AND n.nspname = ${quote_literal(schema)} GROUP BY i.relname, ix.indisunique, ix.indisprimary ORDER BY ix.indisprimary DESC, i.relname ASC;"
-    let res = query_sql_on(mut conn, sql)
-    if res.error.len() > 0u64 { return [] }
-    let out: Vec<IndexInfo> = []
-    for i in 0u64..res.row_count {
-        let name = cell_text_at(res, i, "index_name") ?? ""
-        let uniq = (cell_text_at(res, i, "is_unique") ?? "false") == "true"
-        let prim = (cell_text_at(res, i, "is_primary") ?? "false") == "true"
-        let cols = cell_text_at(res, i, "column_names") ?? ""
-        out.push(IndexInfo { name, columns: cols, is_unique: uniq, is_primary: prim })
-    }
-    out
+    parse_indexes_result(query_sql_on(mut conn, sql))
 }
 
-priv fn query_foreign_keys_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<ForeignKeyInfo>
+pub fn query_indexes_checked_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<IndexInfo>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let sql = "SELECT i.relname AS index_name, CASE WHEN ix.indisunique THEN 'true' ELSE 'false' END AS is_unique, CASE WHEN ix.indisprimary THEN 'true' ELSE 'false' END AS is_primary, string_agg(a.attname, ', ' ORDER BY array_position(ix.indkey, a.attnum)) AS column_names FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_index ix ON ix.indrelid = t.oid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) WHERE t.relname = ${quote_literal(table)} AND n.nspname = ${quote_literal(schema)} GROUP BY i.relname, ix.indisunique, ix.indisprimary ORDER BY ix.indisprimary DESC, i.relname ASC;"
+    let res = query_sql_checked_on(mut conn, sql)?
+    parse_indexes_result(res)
+}
+
+pub fn query_foreign_keys_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<ForeignKeyInfo>
     needs { std.sys.Net, std.sys.Poll }
 {
-    let sql = "SELECT tc.constraint_name, kcu.column_name, ccu.table_name AS foreign_table, ccu.column_name AS foreign_column_name FROM information_schema.table_constraints AS tc JOIN information_schema.key_column_usage AS kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema JOIN information_schema.constraint_column_usage AS ccu ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name = ${quote_literal(table)} AND tc.table_schema = ${quote_literal(schema)};"
-    let res = query_sql_on(mut conn, sql)
-    if res.error.len() > 0u64 { return [] }
-    let out: Vec<ForeignKeyInfo> = []
-    for i in 0u64..res.row_count {
-        out.push(ForeignKeyInfo {
-            constraint_name: cell_text_at(res, i, "constraint_name") ?? ""
-            column_name: cell_text_at(res, i, "column_name") ?? ""
-            foreign_table: cell_text_at(res, i, "foreign_table") ?? ""
-            foreign_column_name: cell_text_at(res, i, "foreign_column_name") ?? ""
-        })
+    parse_foreign_keys_result(query_sql_on(mut conn, build_foreign_keys_sql(schema, table)))
+}
+
+pub fn query_foreign_keys_checked_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<ForeignKeyInfo>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let res = query_sql_checked_on(mut conn, build_foreign_keys_sql(schema, table))?
+    parse_foreign_keys_result(res)
+}
+
+/// Fetches table data + column structure in ONE multi-statement `simple_query` round-trip.
+/// Indexes and foreign keys are left empty and lazy-loaded only when those sub-tabs open.
+pub fn query_table_fast_on(mut conn: pg.Conn, schema: str, table: str, filter: QueryFilter) -> TableBundle
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let data_sql = build_table_data_sql(schema, table, filter)
+    let struct_sql = build_structure_sql(schema, table)
+    let combined = "$data_sql $struct_sql"
+    let start = std.perf.now_ns()
+    let results = try { conn.simple_query(combined)? } catch {
+        e => {
+            if is_pg_transport_error(e) {
+                fail e
+            }
+            return TableBundle {
+                data: QueryResult {
+                    execution_time_ms: (std.perf.now_ns() - start) / 1_000_000u64
+                    query: data_sql
+                    error: pg_error_message(e)
+                }
+            }
+        }
     }
-    out
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    let data = match results.get_view(0u64) {
+        .Some(r0) => convert_pg_result(r0.clone(), data_sql, elapsed)
+        .None => QueryResult { execution_time_ms: elapsed, query: data_sql }
+    }
+    let structure: Vec<ColumnInfo> = match results.get_view(1u64) {
+        .Some(r1) => parse_structure_result(convert_pg_result(r1.clone(), struct_sql, 0u64))
+        .None => []
+    }
+    TableBundle { data, structure, indexes: [], foreign_keys: [] }
 }
 
 priv fn query_table_bundle_on(mut conn: pg.Conn, schema: str, table: str, filter: QueryFilter) -> TableBundle
@@ -521,7 +640,181 @@ priv fn query_table_bundle_on(mut conn: pg.Conn, schema: str, table: str, filter
     TableBundle { data, structure, indexes, foreign_keys }
 }
 
-/// Opens ONE connection to fetch metadata, schemas, databases, tables, and the first table bundle.
+/// Runs version + schemas + databases in 1 round-trip, then tables (1 RTT) + first table fast bundle (1 RTT).
+pub fn query_connect_bootstrap_on(mut conn: pg.Conn, db_name: str, start_ns: u64) -> ConnectBundle
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let meta_sql = "SELECT version(); ${build_schemas_sql()} SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname ASC;"
+    let results = try { conn.simple_query(meta_sql)? } catch {
+        e => {
+            if is_pg_transport_error(e) {
+                fail e
+            }
+            return ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } }
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start_ns) / 1_000_000u64
+
+    let ver = "PostgreSQL"
+    if results.get_view(0u64) is .Some(r0) {
+        let vr = convert_pg_result(r0.clone(), "SELECT version();", elapsed)
+        if cell_text_at(vr, 0u64, "version") is .Some(v) {
+            ver = v
+        }
+    }
+
+    let schemas: Vec<str> = []
+    if results.get_view(1u64) is .Some(r1) {
+        let sr = convert_pg_result(r1.clone(), "", 0u64)
+        for i in 0u64..sr.row_count {
+            if cell_text_at(sr, i, "schema_name") is .Some(sn) {
+                schemas.push(sn)
+            }
+        }
+    }
+    if schemas.len() == 0u64 { schemas.push("public") }
+
+    let dbs: Vec<str> = []
+    if results.get_view(2u64) is .Some(r2) {
+        let dr = convert_pg_result(r2.clone(), "", 0u64)
+        for i in 0u64..dr.row_count {
+            if cell_text_at(dr, i, "datname") is .Some(dn) {
+                dbs.push(dn)
+            }
+        }
+    }
+
+    let first_schema = schemas.get_cloned(0u64) ?? "public"
+    let tables = query_tables_checked_on(mut conn, first_schema)?
+    let first_table = tables.get_cloned(0u64)
+    let first_bundle = match first_table.clone() {
+        .Some(tbl) => query_table_fast_on(mut conn, tbl.schema, tbl.name, QueryFilter {})?
+        .None => TableBundle {}
+    }
+
+    ConnectBundle {
+        meta: ConnectMeta {
+            ok: true
+            database: db_name.clone()
+            version: ver
+            latency_ms: elapsed
+            schemas: move schemas
+            databases: move dbs
+        }
+        first_schema
+        tables: move tables
+        first_table
+        first_bundle
+    }
+}
+
+/// Fetches a schema's tables + first table fast bundle (2 RTTs instead of 5).
+pub fn query_schema_bundle_on(mut conn: pg.Conn, schema: str) -> SchemaBundle
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let tables = query_tables_checked_on(mut conn, schema)?
+    let first_table = tables.get_cloned(0u64)
+    let first_bundle = match first_table.clone() {
+        .Some(tbl) => query_table_fast_on(mut conn, tbl.schema, tbl.name, QueryFilter {})?
+        .None => TableBundle {}
+    }
+    SchemaBundle {
+        ok: true
+        tables: move tables
+        first_table
+        first_bundle
+    }
+}
+
+/// Deletes multiple rows on an already-open connection.
+pub fn batch_delete_on(
+    mut conn: pg.Conn,
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    rows_to_delete: Vec<Vec<Option<str>>>,
+    result_cols: Vec<str>,
+) -> BatchResult
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let count: u64 = 0u64
+    for i in 0u64..rows_to_delete.len() {
+        let .Some(r) = rows_to_delete.get_view(i) else { continue }
+        let sql_opt = build_delete_sql(schema, table, cols, r.clone(), result_cols)
+        match sql_opt {
+            .Some(sql) => {
+                let res = query_sql_on(mut conn, sql)
+                if res.error.len() > 0u64 {
+                    return BatchResult { ok: false, count, error: res.error }
+                }
+                count += 1u64
+            }
+            .None => {
+                return BatchResult { ok: false, count, error: "Cannot delete row: table has no primary key." }
+            }
+        }
+    }
+    BatchResult { ok: true, count }
+}
+
+/// Updates one column across multiple selected rows on an already-open connection.
+pub fn batch_update_on(
+    mut conn: pg.Conn,
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    rows_to_update: Vec<Vec<Option<str>>>,
+    result_cols: Vec<str>,
+    col_name: str,
+    new_value: str,
+) -> BatchResult
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let target_col_opt: Option<ColumnInfo> = .None
+    for c in cols {
+        if c.name == col_name {
+            target_col_opt = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(target_col) = target_col_opt else {
+        return BatchResult { error: "Column '$col_name' not found." }
+    }
+    let val_expr = if new_value.trim().len() == 0u64 || std.text.upper(new_value.trim()) == "NULL" {
+        "NULL"
+    } else {
+        let lit = quote_literal(new_value)
+        let dt = std.text.lower(target_col.data_type)
+        if dt == "boolean" || dt == "bool" { "($lit)::boolean" }
+        else if target_col.enum_values.len() > 0u64 { "($lit)::${quote_ident(target_col.data_type)}" }
+        else { lit }
+    }
+    let count: u64 = 0u64
+    for i in 0u64..rows_to_update.len() {
+        let .Some(r) = rows_to_update.get_view(i) else { continue }
+        let wheres: Vec<str> = []
+        for c in cols {
+            if !c.is_primary_key { continue }
+            if find_row_cell_by_col(c.name, result_cols, r.clone()) is .Some(v) {
+                wheres.push("${quote_ident(c.name)} = ${quote_literal(v)}")
+            }
+        }
+        if wheres.len() == 0u64 {
+            return BatchResult { ok: false, count, error: "Cannot batch update: table has no primary key." }
+        }
+        let sql = "UPDATE ${quote_ident(schema)}.${quote_ident(table)} SET ${quote_ident(col_name)} = $val_expr WHERE ${std.text.join(wheres, " AND ")};"
+        let res = query_sql_on(mut conn, sql)
+        if res.error.len() > 0u64 {
+            return BatchResult { ok: false, count, error: res.error }
+        }
+        count += 1u64
+    }
+    BatchResult { ok: true, count }
+}
+
+/// Opens ONE connection to fetch metadata, schemas, databases, tables, and the first table fast bundle.
 pub fn connect_and_bootstrap(uri: str) -> ConnectBundle
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
@@ -534,62 +827,8 @@ pub fn connect_and_bootstrap(uri: str) -> ConnectBundle
         e => return ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } }
     }
     defer conn.close()
-
-    let ver = "PostgreSQL"
-    let vr = query_sql_on(mut conn, "SELECT version();")
-    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
-    if vr.error.len() > 0u64 {
-        return ConnectBundle { meta: ConnectMeta { error: vr.error } }
-    }
-    if cell_text_at(vr, 0u64, "version") is .Some(v) {
-        ver = v
-    }
-
-    let schemas: Vec<str> = []
-    let sr = query_sql_on(
-        mut conn,
-        "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_toast','pg_temp_1','pg_toast_temp_1') ORDER BY CASE WHEN schema_name = 'public' THEN 0 ELSE 1 END, schema_name ASC;"
-    )
-    if sr.error.len() == 0u64 {
-        for i in 0u64..sr.row_count {
-            if cell_text_at(sr, i, "schema_name") is .Some(sn) {
-                schemas.push(sn)
-            }
-        }
-    }
-    if schemas.len() == 0u64 { schemas.push("public") }
-
-    let dbs: Vec<str> = []
-    let dr = query_sql_on(mut conn, "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname ASC;")
-    if dr.error.len() == 0u64 {
-        for i in 0u64..dr.row_count {
-            if cell_text_at(dr, i, "datname") is .Some(dn) {
-                dbs.push(dn)
-            }
-        }
-    }
-
-    let first_schema = schemas.get_cloned(0u64) ?? "public"
-    let tables = query_tables_on(mut conn, first_schema)
-    let first_table = tables.get_cloned(0u64)
-    let first_bundle = match first_table.clone() {
-        .Some(tbl) => query_table_bundle_on(mut conn, tbl.schema, tbl.name, QueryFilter {})
-        .None => TableBundle {}
-    }
-
-    ConnectBundle {
-        meta: ConnectMeta {
-            ok: true
-            database: db_name
-            version: ver
-            latency_ms: elapsed
-            schemas: move schemas
-            databases: move dbs
-        }
-        first_schema
-        tables: move tables
-        first_table
-        first_bundle
+    try { query_connect_bootstrap_on(mut conn, db_name, start)? } catch {
+        e => ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } }
     }
 }
 
@@ -795,9 +1034,7 @@ pub fn connect_pg_meta(uri: str) -> ConnectMeta
 
     let schemas: Vec<str> = []
     let sr = try {
-        conn.simple_query(
-            "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_toast','pg_temp_1','pg_toast_temp_1') ORDER BY CASE WHEN schema_name = 'public' THEN 0 ELSE 1 END, schema_name ASC;"
-        )?
+        conn.simple_query(build_schemas_sql())?
     } catch { e => { std.sys.Stdio.eprintln("sqlcompass: schemas query failed: ${pg_error_message(e)}"); [] } }
     if sr.get_view(0u64) is .Some(s0) {
         let cs = convert_pg_result(s0.clone(), "", 0u64)
@@ -884,39 +1121,7 @@ pub fn fetch_pg_tables(uri: str, schema: str) -> Vec<TableInfo>
 pub fn fetch_pg_structure(uri: str, schema: str, table: str) -> Vec<ColumnInfo>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
-    let s_lit = quote_literal(schema)
-    let t_lit = quote_literal(table)
-    let sql = "SELECT c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default, CASE WHEN pk.column_name IS NOT NULL THEN 'true' ELSE 'false' END AS is_primary_key, (SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder) FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid WHERE t.typname = c.udt_name OR ('_' || t.typname) = c.udt_name) AS enum_values FROM information_schema.columns c LEFT JOIN (SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = $t_lit AND tc.table_schema = $s_lit) pk ON pk.column_name = c.column_name WHERE c.table_name = $t_lit AND c.table_schema = $s_lit ORDER BY c.ordinal_position;"
-    let res = run_pg_sql(uri, sql)
-    if res.error.len() > 0u64 { return [] }
-    let out: Vec<ColumnInfo> = []
-    for i in 0u64..res.row_count {
-        let name = cell_text_at(res, i, "column_name") ?? ""
-        let dt = cell_text_at(res, i, "data_type") ?? "text"
-        let udt = cell_text_at(res, i, "udt_name") ?? ""
-        let nullable_s = std.text.upper(cell_text_at(res, i, "is_nullable") ?? "YES")
-        let pk_s = std.text.lower(cell_text_at(res, i, "is_primary_key") ?? "false")
-        let def_val = cell_text_at(res, i, "column_default")
-        let enum_raw = cell_text_at(res, i, "enum_values") ?? ""
-        let is_arr = std.text.upper(dt) == "ARRAY" || udt.starts_with("_")
-        let final_dt = if dt == "USER-DEFINED" && udt.len() > 0u64 { udt.clone() }
-            else if is_arr && udt.starts_with("_") { "${udt[1u64..]}[]" }
-            else { dt.clone() }
-        let enums = parse_pg_array_text(enum_raw)
-        if enums.len() == 0u64 && (std.text.lower(dt) == "boolean" || std.text.lower(dt) == "bool") {
-            enums = ["true", "false"]
-        }
-        out.push(ColumnInfo {
-            name
-            data_type: final_dt
-            nullable: nullable_s == "YES"
-            is_primary_key: pk_s == "true" || pk_s == "t"
-            default_value: def_val
-            enum_values: move enums
-            is_array: is_arr
-        })
-    }
-    out
+    parse_structure_result(run_pg_sql(uri, build_structure_sql(schema, table)))
 }
 
 pub fn fetch_pg_indexes(uri: str, schema: str, table: str) -> Vec<IndexInfo>
@@ -939,19 +1144,7 @@ pub fn fetch_pg_indexes(uri: str, schema: str, table: str) -> Vec<IndexInfo>
 pub fn fetch_pg_foreign_keys(uri: str, schema: str, table: str) -> Vec<ForeignKeyInfo>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
-    let sql = "SELECT tc.constraint_name, kcu.column_name, ccu.table_name AS foreign_table, ccu.column_name AS foreign_column_name FROM information_schema.table_constraints AS tc JOIN information_schema.key_column_usage AS kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema JOIN information_schema.constraint_column_usage AS ccu ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name = ${quote_literal(table)} AND tc.table_schema = ${quote_literal(schema)};"
-    let res = run_pg_sql(uri, sql)
-    if res.error.len() > 0u64 { return [] }
-    let out: Vec<ForeignKeyInfo> = []
-    for i in 0u64..res.row_count {
-        out.push(ForeignKeyInfo {
-            constraint_name: cell_text_at(res, i, "constraint_name") ?? ""
-            column_name: cell_text_at(res, i, "column_name") ?? ""
-            foreign_table: cell_text_at(res, i, "foreign_table") ?? ""
-            foreign_column_name: cell_text_at(res, i, "foreign_column_name") ?? ""
-        })
-    }
-    out
+    parse_foreign_keys_result(run_pg_sql(uri, build_foreign_keys_sql(schema, table)))
 }
 
 priv fn restore_fk_role(mut tgt: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {

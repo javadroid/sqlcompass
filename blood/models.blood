@@ -120,6 +120,8 @@ pub struct TabSession {
     pub structure: Vec<ColumnInfo> = []
     pub indexes: Vec<IndexInfo> = []
     pub foreign_keys: Vec<ForeignKeyInfo> = []
+    pub indexes_loaded: bool = false
+    pub fks_loaded: bool = false
 
     pub where_field: ui.TextField = ui.TextField {}
     pub filter_is_json: bool = true
@@ -316,24 +318,6 @@ pub struct ContextMenuState {
     pub y: f32 = 0.0
 }
 
-pub enum PendingJob {
-    TestConn { uri: str }
-    Connect { uri: str, name: str, tag: str, color: str }
-    RefreshTables
-    SelectSchema(str)
-    LoadTable(TableInfo)
-    OpenTableNewTab(TableInfo)
-    RunFilter
-    RunRawSql
-    SaveRow { is_edit: bool, row_index: u64, values: Vec<str> }
-    DeleteRow(u64)
-    BatchDeleteRows(Vec<u64>)
-    BatchUpdateRows { row_indices: Vec<u64>, column: str, new_value: str }
-    DropTable
-    TruncateTable
-    RunTransfer
-}
-
 pub struct ConfirmModalState {
     pub open: bool = false
     pub kind: ConfirmKind = .DeleteRow
@@ -381,7 +365,9 @@ pub struct AppState {
     pub transfer_modal: TransferModalState = TransferModalState.new()
     pub is_loading: bool = false
     pub loading_label: str = ""
-    pub pending_job: Option<PendingJob> = .None
+    pub next_job_id: u64 = 1u64
+    pub active_job_id: u64 = 0u64
+    pub loading_tick: u64 = 0u64
     pub hover_target: HoverTarget = .None
     pub context_menu: ContextMenuState = ContextMenuState {}
 }
@@ -413,6 +399,15 @@ pub fn AppState.select_tab(mut s: AppState, idx: u64) {
     }
 }
 
+pub fn AppState.find_tab_index_by_id(s: AppState, tab_id: u64) -> Option<u64> {
+    for i in 0u64..s.tabs.len() {
+        if s.tabs.get_view(i) is .Some(t) && t.id == tab_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 pub fn AppState.close_tab(mut s: AppState, idx: u64) {
     if s.tabs.len() == 0u64 || idx >= s.tabs.len() { return }
     if s.tabs.len() == 1u64 {
@@ -440,7 +435,7 @@ pub fn AppState.close_tab(mut s: AppState, idx: u64) {
 // Messages emitted by UI controls
 pub enum Msg {
     Noop
-    ExecutePendingJob
+    PollWorker
     // Hover & context menu
     SetHover(HoverTarget)
     NativeRightClick

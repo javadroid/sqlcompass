@@ -270,10 +270,12 @@ priv fn draw_main_panel(tab: TabSession, hover_target: HoverTarget, mut v: ui.Vi
                 pad: ui.Insets.all(3.0)
             })
             v.row("subtabs", ui.Box { w: .Hug, h: .Hug, gap: 3.0, style: tab_wrap_st }) { mut v =>
+                let idx_lbl = if tab.indexes_loaded { "Indexes (${tab.indexes.len()})" } else { "Indexes" }
+                let fk_lbl = if tab.fks_loaded { "FKs (${tab.foreign_keys.len()})" } else { "FKs" }
                 draw_subtab_btn("st_data", "Data (${tab.table_data.row_count})", tab.sub_tab is .Data, .SelectSubTab(.Data), mut v)
                 draw_subtab_btn("st_struct", "Structure (${tab.structure.len()})", tab.sub_tab is .Structure, .SelectSubTab(.Structure), mut v)
-                draw_subtab_btn("st_idx", "Indexes (${tab.indexes.len()})", tab.sub_tab is .Indexes, .SelectSubTab(.Indexes), mut v)
-                draw_subtab_btn("st_fk", "FKs (${tab.foreign_keys.len()})", tab.sub_tab is .ForeignKeys, .SelectSubTab(.ForeignKeys), mut v)
+                draw_subtab_btn("st_idx", idx_lbl, tab.sub_tab is .Indexes, .SelectSubTab(.Indexes), mut v)
+                draw_subtab_btn("st_fk", fk_lbl, tab.sub_tab is .ForeignKeys, .SelectSubTab(.ForeignKeys), mut v)
                 draw_subtab_btn("st_sql", "SQL Console", tab.sub_tab is .SqlConsole, .SelectSubTab(.SqlConsole), mut v)
             }
         }
@@ -739,6 +741,11 @@ priv fn draw_indexes_tab(tab: TabSession, mut v: ui.View<Msg>) {
         v.text_box("ih_c", "COLUMNS", .Fill, .Hug, htxt_st)
         v.text_box("ih_f", "FLAGS", .Fixed { pt: 140.0 }, .Hug, htxt_st)
     }
+    if !tab.indexes_loaded && tab.indexes.len() == 0u64 {
+        let m_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.all(20.0) })
+        v.text("idx_loading", "Loading indexes...", m_st)
+        return
+    }
     v.scroll("idx_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("idx_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
             for i in 0u64..tab.indexes.len() {
@@ -764,6 +771,11 @@ priv fn draw_foreign_keys_tab(tab: TabSession, mut v: ui.View<Msg>) {
         v.text_box("fh_n", "CONSTRAINT", .Fill, .Hug, htxt_st)
         v.text_box("fh_c", "COLUMN", .Fill, .Hug, htxt_st)
         v.text_box("fh_r", "REFERENCES", .Fill, .Hug, htxt_st)
+    }
+    if !tab.fks_loaded && tab.foreign_keys.len() == 0u64 {
+        let m_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.all(20.0) })
+        v.text("fk_loading", "Loading foreign keys...", m_st)
+        return
     }
     v.scroll("fk_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("fk_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>

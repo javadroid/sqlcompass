@@ -246,11 +246,16 @@ pub fn draw_loading_banner(s: AppState, mut v: ui.View<Msg>) {
         color: .Some(accent_green())
         font: ui.Font.sized(10.0, ui.FACE_MONO)
     })
+    let phase = (s.loading_tick / 3u64) % 4u64
+    let dots = if phase == 0u64 { "● ○ ○" }
+        else if phase == 1u64 { "○ ● ○" }
+        else if phase == 2u64 { "○ ○ ●" }
+        else { "○ ● ○" }
     v.row("loading_banner", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 0.0, style: bar_st }) { mut v =>
         v.rect("lb_stripe", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: stripe_st })
         v.row("lb_inner", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-            v.text("lb_dot", "●", sub_st)
-            v.text("lb_msg", "Loading: ${s.loading_label} — please wait...", txt_st)
+            v.text("lb_dot", dots, sub_st)
+            v.text("lb_msg", "Loading: ${s.loading_label} — UI stays responsive", txt_st)
             v.space()
             v.text("lb_busy", "WORKING", sub_st)
         }

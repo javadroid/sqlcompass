@@ -1,0 +1,624 @@
+/// Dedicated background OS worker thread with a persistent 2-slot LRU `pg.Conn` cache.
+/// All PostgreSQL network I/O runs here so the Win32 UI thread never blocks or shows "(Not Responding)".
+namespace sqlcompass
+
+// ---------------------------------------------------------------------------
+// Worker request / response messages (all owned, automatically Portable)
+// ---------------------------------------------------------------------------
+
+pub struct WorkerReq {
+    pub job_id: u64 = 0u64
+    pub tab_id: u64 = 0u64
+    pub kind: WorkerReqKind
+}
+
+pub enum WorkerReqKind {
+    TestConn { uri: str }
+    Connect { uri: str, name: str, tag: str, color: str }
+    RefreshTables { uri: str, schema: str }
+    SelectSchema { uri: str, schema: str }
+    LoadTable { uri: str, table: TableInfo, open_new_tab: bool, target_sub_tab: WorkspaceSubTab }
+    FetchIndexes { uri: str, schema: str, table_name: str }
+    FetchForeignKeys { uri: str, schema: str, table_name: str }
+    RunFilter { uri: str, sql: str }
+    RunRawSql { uri: str, sql: str }
+    SaveRow { uri: str, is_edit: bool, sql: str, refresh_sql: str }
+    DeleteRow { uri: str, sql: str, refresh_sql: str }
+    BatchDeleteRows { uri: str, schema: str, table: str, cols: Vec<ColumnInfo>, rows: Vec<Vec<Option<str>>>, result_cols: Vec<str>, refresh_sql: str }
+    BatchUpdateRows { uri: str, schema: str, table: str, cols: Vec<ColumnInfo>, rows: Vec<Vec<Option<str>>>, result_cols: Vec<str>, column: str, new_value: str, refresh_sql: str }
+    DropTable { uri: str, schema: str, table_name: str }
+    TruncateTable { uri: str, schema: str, table_name: str, refresh_sql: str }
+    RunTransfer { source_uri: str, target_uri: str, schema: str, table_names: Vec<str>, mode: TransferMode, disable_fk: bool }
+}
+
+pub struct WorkerResp {
+    pub job_id: u64 = 0u64
+    pub tab_id: u64 = 0u64
+    pub kind: WorkerRespKind
+}
+
+pub enum WorkerRespKind {
+    TestConnDone(TestConnResult)
+    ConnectDone { uri: str, name: str, tag: str, color: str, bundle: ConnectBundle }
+    RefreshTablesDone { tables: Vec<TableInfo>, error: str }
+    SelectSchemaDone { schema: str, bundle: SchemaBundle }
+    LoadTableDone { table: TableInfo, bundle: TableBundle, open_new_tab: bool, target_sub_tab: WorkspaceSubTab }
+    FetchIndexesDone { table_name: str, indexes: Vec<IndexInfo>, error: str }
+    FetchForeignKeysDone { table_name: str, foreign_keys: Vec<ForeignKeyInfo>, error: str }
+    FilterDataDone(QueryResult)
+    RawSqlDone(QueryResult)
+    SaveRowDone { is_edit: bool, ok: bool, error: str, refreshed: Option<QueryResult> }
+    DeleteRowDone { ok: bool, error: str, refreshed: Option<QueryResult> }
+    BatchDeleteDone { res: BatchResult, refreshed: Option<QueryResult> }
+    BatchUpdateDone { res: BatchResult, refreshed: Option<QueryResult> }
+    DropTableDone { table_name: str, ok: bool, error: str, tables: Vec<TableInfo> }
+    TruncateTableDone { table_name: str, ok: bool, error: str, refreshed: Option<QueryResult> }
+    TransferDone(TransferSummary)
+}
+
+// ---------------------------------------------------------------------------
+// Linear-safe 2-slot LRU pg.Conn cache
+// ---------------------------------------------------------------------------
+
+priv linear enum CachedConn {
+    Empty
+    Open { uri: str, conn: pg.Conn }
+}
+
+priv linear struct ConnCache {
+    slot0: CachedConn
+    slot1: CachedConn
+}
+
+priv linear enum CheckoutResult {
+    Hit { conn: pg.Conn, rest: ConnCache }
+    Miss { rest: ConnCache }
+}
+
+priv linear enum OpenResult {
+    Ok { conn: pg.Conn, from_cache: bool, rest: ConnCache }
+    Err { error: str, rest: ConnCache }
+}
+
+priv fn close_slot(move slot: CachedConn) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .Empty => ()
+        .Open { conn, .. } => conn.close()
+    }
+}
+
+priv fn cache_empty() -> ConnCache {
+    ConnCache { slot0: .Empty, slot1: .Empty }
+}
+
+priv fn cache_close_all(move cache: ConnCache) needs { std.sys.Net, std.sys.Poll } {
+    let ConnCache { slot0, slot1 } = move cache
+    close_slot(move slot0)
+    close_slot(move slot1)
+}
+
+priv fn cache_checkout(move cache: ConnCache, uri: str) -> CheckoutResult {
+    let ConnCache { slot0, slot1 } = move cache
+    match move slot0 {
+        .Open { uri: u0, conn: c0 } => {
+            if u0 == uri {
+                return .Hit { conn: move c0, rest: ConnCache { slot0: .Empty, slot1: move slot1 } }
+            }
+            match move slot1 {
+                .Open { uri: u1, conn: c1 } => {
+                    if u1 == uri {
+                        return .Hit {
+                            conn: move c1
+                            rest: ConnCache { slot0: .Open { uri: u0, conn: move c0 }, slot1: .Empty }
+                        }
+                    }
+                    .Miss {
+                        rest: ConnCache {
+                            slot0: .Open { uri: u0, conn: move c0 }
+                            slot1: .Open { uri: u1, conn: move c1 }
+                        }
+                    }
+                }
+                .Empty => {
+                    .Miss {
+                        rest: ConnCache {
+                            slot0: .Open { uri: u0, conn: move c0 }
+                            slot1: .Empty
+                        }
+                    }
+                }
+            }
+        }
+        .Empty => {
+            match move slot1 {
+                .Open { uri: u1, conn: c1 } => {
+                    if u1 == uri {
+                        return .Hit { conn: move c1, rest: ConnCache { slot0: .Empty, slot1: .Empty } }
+                    }
+                    .Miss { rest: ConnCache { slot0: .Empty, slot1: .Open { uri: u1, conn: move c1 } } }
+                }
+                .Empty => .Miss { rest: ConnCache { slot0: .Empty, slot1: .Empty } }
+            }
+        }
+    }
+}
+
+priv fn cache_checkin(move cache: ConnCache, uri: str, move conn: pg.Conn) -> ConnCache
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let ConnCache { slot0, slot1 } = move cache
+    // Evict oldest (slot1); demote slot0 -> slot1; place newest in slot0.
+    close_slot(move slot1)
+    ConnCache {
+        slot0: .Open { uri: uri.clone(), conn: move conn }
+        slot1: move slot0
+    }
+}
+
+priv fn open_fresh_conn(uri: str) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error }
+{
+    let cfg = parse_pg_config(uri)?
+    pg.connect(cfg)?
+}
+
+priv fn acquire_conn(move cache: ConnCache, uri: str) -> OpenResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match cache_checkout(move cache, uri) {
+        .Hit { conn, rest } => .Ok { conn: move conn, from_cache: true, rest: move rest }
+        .Miss { rest } => {
+            let conn = try { open_fresh_conn(uri)? } catch {
+                e => return .Err { error: pg_error_message(e), rest: move rest }
+            }
+            .Ok { conn: move conn, from_cache: false, rest: move rest }
+        }
+    }
+}
+
+priv fn refresh_after_mutation(mut conn: pg.Conn, refresh_sql: str) -> Option<QueryResult>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if refresh_sql.trim().len() == 0u64 { return .None }
+    let res = try { query_sql_checked_on(mut conn, refresh_sql)? } catch {
+        e => return .Some(QueryResult { query: refresh_sql.clone(), error: pg_error_message(e) })
+    }
+    .Some(move res)
+}
+
+// ---------------------------------------------------------------------------
+// Per-request handlers (reuse cached pg.Conn + reconnect once on stale socket)
+// ---------------------------------------------------------------------------
+
+priv fn do_connect(move cache: ConnCache, uri: str) -> (ConnCache, ConnectBundle)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let start = std.perf.now_ns()
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return (move cache, ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } })
+    }
+    let db_name = cfg.database.clone()
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, ConnectBundle { meta: ConnectMeta { error } })
+        .Ok { conn, from_cache, rest } => {
+            let out = try { query_connect_bootstrap_on(mut conn, db_name, start)? } catch {
+                e => {
+                    conn.close()
+                    if from_cache && is_pg_transport_error(e) {
+                        let fresh = try { open_fresh_conn(uri)? } catch {
+                            e2 => return (move rest, ConnectBundle { meta: ConnectMeta { error: pg_error_message(e2) } })
+                        }
+                        let retry = try { query_connect_bootstrap_on(mut fresh, db_name, start)? } catch {
+                            e2 => {
+                                fresh.close()
+                                return (move rest, ConnectBundle { meta: ConnectMeta { error: pg_error_message(e2) } })
+                            }
+                        }
+                        let next_c = cache_checkin(move rest, uri, move fresh)
+                        return (move next_c, move retry)
+                    }
+                    return (move rest, ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } })
+                }
+            }
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, move out)
+        }
+    }
+}
+
+priv fn do_refresh_tables(move cache: ConnCache, uri: str, schema: str) -> (ConnCache, Vec<TableInfo>, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, [], error)
+        .Ok { conn, from_cache, rest } => {
+            let tables = try { query_tables_checked_on(mut conn, schema)? } catch {
+                e => {
+                    conn.close()
+                    if from_cache && is_pg_transport_error(e) {
+                        let fresh = try { open_fresh_conn(uri)? } catch {
+                            e2 => return (move rest, [], pg_error_message(e2))
+                        }
+                        let retry = try { query_tables_checked_on(mut fresh, schema)? } catch {
+                            e2 => {
+                                fresh.close()
+                                return (move rest, [], pg_error_message(e2))
+                            }
+                        }
+                        let next_c = cache_checkin(move rest, uri, move fresh)
+                        return (move next_c, move retry, "")
+                    }
+                    return (move rest, [], pg_error_message(e))
+                }
+            }
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, move tables, "")
+        }
+    }
+}
+
+priv fn do_select_schema(move cache: ConnCache, uri: str, schema: str) -> (ConnCache, SchemaBundle)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, SchemaBundle { error })
+        .Ok { conn, from_cache, rest } => {
+            let sb = try { query_schema_bundle_on(mut conn, schema)? } catch {
+                e => {
+                    conn.close()
+                    if from_cache && is_pg_transport_error(e) {
+                        let fresh = try { open_fresh_conn(uri)? } catch {
+                            e2 => return (move rest, SchemaBundle { error: pg_error_message(e2) })
+                        }
+                        let retry = try { query_schema_bundle_on(mut fresh, schema)? } catch {
+                            e2 => {
+                                fresh.close()
+                                return (move rest, SchemaBundle { error: pg_error_message(e2) })
+                            }
+                        }
+                        let next_c = cache_checkin(move rest, uri, move fresh)
+                        return (move next_c, move retry)
+                    }
+                    return (move rest, SchemaBundle { error: pg_error_message(e) })
+                }
+            }
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, move sb)
+        }
+    }
+}
+
+priv fn do_load_table(move cache: ConnCache, uri: str, tbl: TableInfo) -> (ConnCache, TableBundle)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, TableBundle { data: QueryResult { error } })
+        .Ok { conn, from_cache, rest } => {
+            let bundle = try { query_table_fast_on(mut conn, tbl.schema, tbl.name, QueryFilter {})? } catch {
+                e => {
+                    conn.close()
+                    if from_cache && is_pg_transport_error(e) {
+                        let fresh = try { open_fresh_conn(uri)? } catch {
+                            e2 => return (move rest, TableBundle { data: QueryResult { error: pg_error_message(e2) } })
+                        }
+                        let retry = try { query_table_fast_on(mut fresh, tbl.schema, tbl.name, QueryFilter {})? } catch {
+                            e2 => {
+                                fresh.close()
+                                return (move rest, TableBundle { data: QueryResult { error: pg_error_message(e2) } })
+                            }
+                        }
+                        let next_c = cache_checkin(move rest, uri, move fresh)
+                        return (move next_c, move retry)
+                    }
+                    return (move rest, TableBundle { data: QueryResult { error: pg_error_message(e) } })
+                }
+            }
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, move bundle)
+        }
+    }
+}
+
+priv fn do_fetch_indexes(move cache: ConnCache, uri: str, schema: str, table_name: str) -> (ConnCache, Vec<IndexInfo>, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, [], error)
+        .Ok { conn, from_cache, rest } => {
+            let idxs = try { query_indexes_checked_on(mut conn, schema, table_name)? } catch {
+                e => {
+                    conn.close()
+                    if from_cache && is_pg_transport_error(e) {
+                        let fresh = try { open_fresh_conn(uri)? } catch {
+                            e2 => return (move rest, [], pg_error_message(e2))
+                        }
+                        let retry = try { query_indexes_checked_on(mut fresh, schema, table_name)? } catch {
+                            e2 => {
+                                fresh.close()
+                                return (move rest, [], pg_error_message(e2))
+                            }
+                        }
+                        let next_c = cache_checkin(move rest, uri, move fresh)
+                        return (move next_c, move retry, "")
+                    }
+                    return (move rest, [], pg_error_message(e))
+                }
+            }
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, move idxs, "")
+        }
+    }
+}
+
+priv fn do_fetch_fks(move cache: ConnCache, uri: str, schema: str, table_name: str) -> (ConnCache, Vec<ForeignKeyInfo>, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, [], error)
+        .Ok { conn, from_cache, rest } => {
+            let fks = try { query_foreign_keys_checked_on(mut conn, schema, table_name)? } catch {
+                e => {
+                    conn.close()
+                    if from_cache && is_pg_transport_error(e) {
+                        let fresh = try { open_fresh_conn(uri)? } catch {
+                            e2 => return (move rest, [], pg_error_message(e2))
+                        }
+                        let retry = try { query_foreign_keys_checked_on(mut fresh, schema, table_name)? } catch {
+                            e2 => {
+                                fresh.close()
+                                return (move rest, [], pg_error_message(e2))
+                            }
+                        }
+                        let next_c = cache_checkin(move rest, uri, move fresh)
+                        return (move next_c, move retry, "")
+                    }
+                    return (move rest, [], pg_error_message(e))
+                }
+            }
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, move fks, "")
+        }
+    }
+}
+
+priv fn do_read_sql(move cache: ConnCache, uri: str, sql: str) -> (ConnCache, QueryResult)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, QueryResult { query: sql.clone(), error })
+        .Ok { conn, from_cache, rest } => {
+            let qr = try { query_sql_checked_on(mut conn, sql)? } catch {
+                e => {
+                    conn.close()
+                    if from_cache && is_pg_transport_error(e) {
+                        let fresh = try { open_fresh_conn(uri)? } catch {
+                            e2 => return (move rest, QueryResult { query: sql.clone(), error: pg_error_message(e2) })
+                        }
+                        let retry = try { query_sql_checked_on(mut fresh, sql)? } catch {
+                            e2 => {
+                                fresh.close()
+                                return (move rest, QueryResult { query: sql.clone(), error: pg_error_message(e2) })
+                            }
+                        }
+                        let next_c = cache_checkin(move rest, uri, move fresh)
+                        return (move next_c, move retry)
+                    }
+                    return (move rest, QueryResult { query: sql.clone(), error: pg_error_message(e) })
+                }
+            }
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, move qr)
+        }
+    }
+}
+
+priv fn do_mutation_sql(move cache: ConnCache, uri: str, sql: str, refresh_sql: str) -> (ConnCache, bool, str, Option<QueryResult>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    match acquire_conn(move cache, uri) {
+        .Err { error, rest } => (move rest, false, error, .None)
+        .Ok { conn, from_cache: _, rest } => {
+            let res = try { query_sql_checked_on(mut conn, sql)? } catch {
+                e => {
+                    conn.close()
+                    return (move rest, false, pg_error_message(e), .None)
+                }
+            }
+            if res.error.len() > 0u64 {
+                let next_c = cache_checkin(move rest, uri, move conn)
+                return (move next_c, false, res.error, .None)
+            }
+            let refreshed = refresh_after_mutation(mut conn, refresh_sql)
+            let next_c = cache_checkin(move rest, uri, move conn)
+            (move next_c, true, "", move refreshed)
+        }
+    }
+}
+
+priv fn process_worker_req(move cache: ConnCache, move req: WorkerReq) -> (ConnCache, WorkerResp)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    let jid = req.job_id
+    let tid = req.tab_id
+    match move req.kind {
+        .TestConn { uri } => {
+            let res = test_pg_connection(uri)
+            (move cache, WorkerResp { job_id: jid, tab_id: tid, kind: .TestConnDone(move res) })
+        }
+        .Connect { uri, name, tag, color } => {
+            let (next_c, bundle) = do_connect(move cache, uri)
+            (move next_c, WorkerResp { job_id: jid, tab_id: tid, kind: .ConnectDone { uri, name, tag, color, bundle: move bundle } })
+        }
+        .RefreshTables { uri, schema } => {
+            let (next_c, tables, error) = do_refresh_tables(move cache, uri, schema)
+            (move next_c, WorkerResp { job_id: jid, tab_id: tid, kind: .RefreshTablesDone { tables: move tables, error } })
+        }
+        .SelectSchema { uri, schema } => {
+            let (next_c, bundle) = do_select_schema(move cache, uri, schema)
+            (move next_c, WorkerResp { job_id: jid, tab_id: tid, kind: .SelectSchemaDone { schema, bundle: move bundle } })
+        }
+        .LoadTable { uri, table, open_new_tab, target_sub_tab } => {
+            let (next_c, bundle) = do_load_table(move cache, uri, table.clone())
+            (move next_c, WorkerResp {
+                job_id: jid
+                tab_id: tid
+                kind: .LoadTableDone { table, bundle: move bundle, open_new_tab, target_sub_tab }
+            })
+        }
+        .FetchIndexes { uri, schema, table_name } => {
+            let (next_c, indexes, error) = do_fetch_indexes(move cache, uri, schema, table_name)
+            (move next_c, WorkerResp {
+                job_id: jid
+                tab_id: tid
+                kind: .FetchIndexesDone { table_name, indexes: move indexes, error }
+            })
+        }
+        .FetchForeignKeys { uri, schema, table_name } => {
+            let (next_c, foreign_keys, error) = do_fetch_fks(move cache, uri, schema, table_name)
+            (move next_c, WorkerResp {
+                job_id: jid
+                tab_id: tid
+                kind: .FetchForeignKeysDone { table_name, foreign_keys: move foreign_keys, error }
+            })
+        }
+        .RunFilter { uri, sql } => {
+            let (next_c, qr) = do_read_sql(move cache, uri, sql)
+            (move next_c, WorkerResp { job_id: jid, tab_id: tid, kind: .FilterDataDone(move qr) })
+        }
+        .RunRawSql { uri, sql } => {
+            let (next_c, qr) = do_read_sql(move cache, uri, sql)
+            (move next_c, WorkerResp { job_id: jid, tab_id: tid, kind: .RawSqlDone(move qr) })
+        }
+        .SaveRow { uri, is_edit, sql, refresh_sql } => {
+            let (next_c, ok, error, refreshed) = do_mutation_sql(move cache, uri, sql, refresh_sql)
+            (move next_c, WorkerResp {
+                job_id: jid
+                tab_id: tid
+                kind: .SaveRowDone { is_edit, ok, error, refreshed: move refreshed }
+            })
+        }
+        .DeleteRow { uri, sql, refresh_sql } => {
+            let (next_c, ok, error, refreshed) = do_mutation_sql(move cache, uri, sql, refresh_sql)
+            (move next_c, WorkerResp {
+                job_id: jid
+                tab_id: tid
+                kind: .DeleteRowDone { ok, error, refreshed: move refreshed }
+            })
+        }
+        .BatchDeleteRows { uri, schema, table, cols, rows, result_cols, refresh_sql } => {
+            match acquire_conn(move cache, uri) {
+                .Err { error, rest } => {
+                    (move rest, WorkerResp {
+                        job_id: jid
+                        tab_id: tid
+                        kind: .BatchDeleteDone { res: BatchResult { error }, refreshed: .None }
+                    })
+                }
+                .Ok { conn, from_cache: _, rest } => {
+                    let res = batch_delete_on(mut conn, schema, table, cols, rows, result_cols)
+                    let refreshed: Option<QueryResult> = if res.ok { refresh_after_mutation(mut conn, refresh_sql) } else { .None }
+                    let next_c = cache_checkin(move rest, uri, move conn)
+                    (move next_c, WorkerResp {
+                        job_id: jid
+                        tab_id: tid
+                        kind: .BatchDeleteDone { res, refreshed: move refreshed }
+                    })
+                }
+            }
+        }
+        .BatchUpdateRows { uri, schema, table, cols, rows, result_cols, column, new_value, refresh_sql } => {
+            match acquire_conn(move cache, uri) {
+                .Err { error, rest } => {
+                    (move rest, WorkerResp {
+                        job_id: jid
+                        tab_id: tid
+                        kind: .BatchUpdateDone { res: BatchResult { error }, refreshed: .None }
+                    })
+                }
+                .Ok { conn, from_cache: _, rest } => {
+                    let res = batch_update_on(mut conn, schema, table, cols, rows, result_cols, column, new_value)
+                    let refreshed: Option<QueryResult> = if res.ok { refresh_after_mutation(mut conn, refresh_sql) } else { .None }
+                    let next_c = cache_checkin(move rest, uri, move conn)
+                    (move next_c, WorkerResp {
+                        job_id: jid
+                        tab_id: tid
+                        kind: .BatchUpdateDone { res, refreshed: move refreshed }
+                    })
+                }
+            }
+        }
+        .DropTable { uri, schema, table_name } => {
+            let sql = build_drop_sql(schema, table_name)
+            match acquire_conn(move cache, uri) {
+                .Err { error, rest } => {
+                    (move rest, WorkerResp {
+                        job_id: jid
+                        tab_id: tid
+                        kind: .DropTableDone { table_name, ok: false, error, tables: [] }
+                    })
+                }
+                .Ok { conn, from_cache: _, rest } => {
+                    let res = try { query_sql_checked_on(mut conn, sql)? } catch {
+                        e => {
+                            conn.close()
+                            return (move rest, WorkerResp {
+                                job_id: jid
+                                tab_id: tid
+                                kind: .DropTableDone { table_name, ok: false, error: pg_error_message(e), tables: [] }
+                            })
+                        }
+                    }
+                    if res.error.len() > 0u64 {
+                        let next_c = cache_checkin(move rest, uri, move conn)
+                        return (move next_c, WorkerResp {
+                            job_id: jid
+                            tab_id: tid
+                            kind: .DropTableDone { table_name, ok: false, error: res.error, tables: [] }
+                        })
+                    }
+                    let tables = query_tables_on(mut conn, schema)
+                    let next_c = cache_checkin(move rest, uri, move conn)
+                    (move next_c, WorkerResp {
+                        job_id: jid
+                        tab_id: tid
+                        kind: .DropTableDone { table_name, ok: true, error: "", tables: move tables }
+                    })
+                }
+            }
+        }
+        .TruncateTable { uri, schema, table_name, refresh_sql } => {
+            let sql = build_truncate_sql(schema, table_name)
+            let (next_c, ok, error, refreshed) = do_mutation_sql(move cache, uri, sql, refresh_sql)
+            (move next_c, WorkerResp {
+                job_id: jid
+                tab_id: tid
+                kind: .TruncateTableDone { table_name, ok, error, refreshed: move refreshed }
+            })
+        }
+        .RunTransfer { source_uri, target_uri, schema, table_names, mode, disable_fk } => {
+            let sum = run_pg_transfer(source_uri, target_uri, schema, table_names, mode, disable_fk)
+            (move cache, WorkerResp { job_id: jid, tab_id: tid, kind: .TransferDone(move sum) })
+        }
+    }
+}
+
+/// Long-lived worker thread loop: receives `WorkerReq` items, executes them using the
+/// persistent LRU connection cache, and posts `WorkerResp` items back to the UI thread.
+pub fn db_worker_loop(
+    req_ch: std.sync.Channel<WorkerReq>,
+    resp_sink: std.sync.Sink<WorkerResp>,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    let cache = cache_empty()
+    loop {
+        let req = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        let (next_cache, resp) = process_worker_req(move cache, move req)
+        cache = move next_cache
+        let _ = resp_sink.send(move resp)
+    }
+    cache_close_all(move cache)
+}

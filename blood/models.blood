@@ -1,0 +1,541 @@
+/// Data models, tab state, modal state, and UI messages for native SQLCompass.
+namespace sqlcompass
+
+@derive(std.Json, Eq, Show)
+pub struct SavedConnection {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(rename: "connectionString")
+    pub connection_string: str = ""
+    @std.Json(rename: "type")
+    pub db_type: str = "postgresql"
+    pub tag: str = "development"
+    pub color: str = "#00ed64"
+    @std.Json(rename: "isFavorite")
+    pub is_favorite: bool = false
+    @std.Json(rename: "lastConnectedAt")
+    pub last_connected_at: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TableInfo {
+    pub name: str = ""
+    pub schema: str = "public"
+    pub row_count: i64 = 0i64
+    pub total_size: str = "0 kB"
+}
+
+@derive(Eq, Show)
+pub struct ColumnInfo {
+    pub name: str = ""
+    pub data_type: str = "text"
+    pub nullable: bool = true
+    pub is_primary_key: bool = false
+    pub default_value: Option<str> = .None
+    pub enum_values: Vec<str> = []
+    pub is_array: bool = false
+}
+
+@derive(Eq, Show)
+pub struct IndexInfo {
+    pub name: str = ""
+    pub columns: str = ""
+    pub is_unique: bool = false
+    pub is_primary: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ForeignKeyInfo {
+    pub constraint_name: str = ""
+    pub column_name: str = ""
+    pub foreign_table: str = ""
+    pub foreign_column_name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub columns: Vec<str> = []
+    pub rows: Vec<Vec<Option<str>>> = []
+    pub row_count: u64 = 0u64
+    pub rows_affected: i64 = 0i64
+    pub execution_time_ms: u64 = 0u64
+    pub query: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct QueryFilter {
+    pub where_clause: str = ""
+    pub select_clause: str = "*"
+    pub order_by: str = ""
+    pub limit: u64 = 50u64
+    pub offset: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceSubTab {
+    Data
+    Structure
+    Indexes
+    ForeignKeys
+    SqlConsole
+}
+
+@derive(Copy, Eq, Show)
+pub enum DataViewMode {
+    Table
+    Json
+    Cards
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransferMode {
+    Append
+    FullReplace
+    SyncUpsert
+}
+
+pub struct TabSession {
+    pub id: u64 = 1u64
+    pub title: str = "New Connection"
+    pub custom_title: str = ""
+    pub is_connected: bool = false
+    pub active_conn: Option<SavedConnection> = .None
+    pub server_version: str = ""
+    pub latency_ms: u64 = 0u64
+    pub conn_error: str = ""
+
+    pub active_database: str = "postgres"
+    pub active_schema: str = "public"
+    pub schemas: Vec<str> = ["public"]
+    pub databases: Vec<str> = []
+
+    pub tables: Vec<TableInfo> = []
+    pub table_search_field: ui.TextField = ui.TextField {}
+    pub active_table: Option<TableInfo> = .None
+    pub sub_tab: WorkspaceSubTab = .Data
+    pub view_mode: DataViewMode = .Table
+
+    pub table_data: QueryResult = QueryResult {}
+    pub structure: Vec<ColumnInfo> = []
+    pub indexes: Vec<IndexInfo> = []
+    pub foreign_keys: Vec<ForeignKeyInfo> = []
+    pub indexes_loaded: bool = false
+    pub fks_loaded: bool = false
+
+    pub where_field: ui.TextField = ui.TextField {}
+    pub filter_is_json: bool = true
+    pub filter_error: str = ""
+    pub compiled_where_preview: str = ""
+    pub select_field: ui.TextField = ui.TextField {}
+    pub order_field: ui.TextField = ui.TextField {}
+    pub limit_field: ui.TextField = ui.TextField {}
+    pub offset_field: ui.TextField = ui.TextField {}
+
+    pub sql_field: ui.TextField = ui.TextField {}
+    pub sql_result: QueryResult = QueryResult {}
+
+    pub selected_rows: Vec<u64> = []
+    pub last_selected_row: Option<u64> = .None
+    pub last_click_table: str = ""
+    pub last_click_ns: u64 = 0u64
+    pub status_msg: str = ""
+    pub status_is_err: bool = false
+}
+
+pub fn TabSession.new(id: u64) -> TabSession {
+    let where_f = ui.TextField {}
+    where_f.set("{}")
+    let select_f = ui.TextField {}
+    select_f.set("*")
+    let limit_f = ui.TextField {}
+    limit_f.set("50")
+    let offset_f = ui.TextField {}
+    offset_f.set("0")
+    let sql_f = ui.TextField {}
+    sql_f.set("SELECT version();")
+    TabSession {
+        id
+        where_field: where_f
+        select_field: select_f
+        limit_field: limit_f
+        offset_field: offset_f
+        sql_field: sql_f
+    }
+}
+
+pub fn TabSession.is_row_selected(t: TabSession, row: u64) -> bool {
+    for r in t.selected_rows {
+        if r == row { return true }
+    }
+    false
+}
+
+pub fn TabSession.toggle_row_selection(mut t: TabSession, row: u64) {
+    let found = false
+    let next: Vec<u64> = []
+    for r in t.selected_rows {
+        if r == row {
+            found = true
+        } else {
+            next.push(r)
+        }
+    }
+    if !found {
+        next.push(row)
+    }
+    t.selected_rows = move next
+    t.last_selected_row = .Some(row)
+}
+
+pub fn TabSession.select_row_range(mut t: TabSession, row: u64) {
+    let anchor = t.last_selected_row ?? row
+    let lo = if anchor < row { anchor } else { row }
+    let hi = if anchor > row { anchor } else { row }
+    for idx in lo..=hi {
+        if !t.is_row_selected(idx) {
+            t.selected_rows.push(idx)
+        }
+    }
+    t.last_selected_row = .Some(row)
+}
+
+pub fn TabSession.toggle_select_all(mut t: TabSession) {
+    let total = t.table_data.row_count
+    if total == 0u64 {
+        t.selected_rows = []
+        return
+    }
+    if t.selected_rows.len() >= total {
+        t.selected_rows = []
+    } else {
+        let all: Vec<u64> = Vec.with_capacity<u64>(total)
+        for i in 0u64..total {
+            all.push(i)
+        }
+        t.selected_rows = move all
+    }
+}
+
+pub fn TabSession.clear_selection(mut t: TabSession) {
+    t.selected_rows = []
+    t.last_selected_row = .None
+}
+
+pub fn TabSession.display_title(t: TabSession) -> str {
+    if t.custom_title.len() > 0u64 { return t.custom_title.clone() }
+    match t.active_conn {
+        .Some(c) if t.is_connected => {
+            match t.active_table {
+                .Some(tbl) => "${c.name} • ${tbl.name}"
+                .None => c.name.clone()
+            }
+        }
+        _ => "New Connection"
+    }
+}
+
+pub struct ConnectionFormState {
+    pub name_field: ui.TextField = ui.TextField {}
+    pub uri_field: ui.TextField = ui.TextField {}
+    pub tag: str = "development"
+    pub color_hex: str = "#00ed64"
+    pub search_field: ui.TextField = ui.TextField {}
+    pub filter_tag: str = "all"
+    pub test_ok: Option<bool> = .None
+    pub test_msg: str = ""
+    pub save_notice: str = ""
+    pub conn_error: str = ""
+    pub show_advanced: bool = false
+    pub ssl_mode: str = "prefer"
+    pub timeout_field: ui.TextField = ui.TextField {}
+}
+
+pub fn ConnectionFormState.new() -> ConnectionFormState {
+    let name_f = ui.TextField {}
+    name_f.set("Local PostgreSQL")
+    let uri_f = ui.TextField {}
+    uri_f.set("postgresql://postgres:postgres@localhost:5432/postgres")
+    let timeout_f = ui.TextField {}
+    timeout_f.set("10")
+    ConnectionFormState {
+        name_field: name_f
+        uri_field: uri_f
+        timeout_field: timeout_f
+    }
+}
+
+pub struct EditConnModal {
+    pub open: bool = false
+    pub id: str = ""
+    pub name_field: ui.TextField = ui.TextField {}
+    pub uri_field: ui.TextField = ui.TextField {}
+    pub tag: str = "development"
+    pub color_hex: str = "#00ed64"
+    pub is_favorite: bool = false
+}
+
+pub struct RowModalState {
+    pub open: bool = false
+    pub is_edit: bool = false
+    pub row_index: u64 = 0u64
+    pub col_names: Vec<str> = []
+    pub col_types: Vec<str> = []
+    pub col_is_pk: Vec<bool> = []
+    pub fields: Vec<ui.TextField> = []
+    pub error_msg: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfirmKind {
+    DropTable
+    TruncateTable
+    DeleteRow
+    BatchDeleteRows
+}
+
+pub struct BatchEditModalState {
+    pub open: bool = false
+    pub col_idx: u64 = 0u64
+    pub value_field: ui.TextField = ui.TextField {}
+    pub error_msg: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum HoverTarget {
+    None
+    Tab(u64)
+    SidebarTable(u64)
+    DataRow(u64)
+    SavedConn(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContextMenuState {
+    pub open: bool = false
+    pub target: HoverTarget = .None
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub struct ConfirmModalState {
+    pub open: bool = false
+    pub kind: ConfirmKind = .DeleteRow
+    pub target_name: str = ""
+    pub row_index: u64 = 0u64
+}
+
+pub struct RenameTabModal {
+    pub open: bool = false
+    pub tab_index: u64 = 0u64
+    pub title_field: ui.TextField = ui.TextField {}
+}
+
+pub struct TransferModalState {
+    pub open: bool = false
+    pub source_field: ui.TextField = ui.TextField {}
+    pub target_field: ui.TextField = ui.TextField {}
+    pub schema_field: ui.TextField = ui.TextField {}
+    pub tables_field: ui.TextField = ui.TextField {}
+    pub mode: TransferMode = .Append
+    pub disable_fk: bool = false
+    pub status_msg: str = ""
+    pub is_err: bool = false
+}
+
+pub fn TransferModalState.new() -> TransferModalState {
+    let schema_f = ui.TextField {}
+    schema_f.set("public")
+    TransferModalState {
+        schema_field: schema_f
+    }
+}
+
+pub struct AppState {
+    pub tabs: Vec<TabSession> = []
+    pub active_tab: u64 = 0u64
+    pub next_tab_id: u64 = 2u64
+    pub saved_connections: Vec<SavedConnection> = []
+    pub conn_form: ConnectionFormState = ConnectionFormState.new()
+    pub edit_conn_modal: EditConnModal = EditConnModal {}
+    pub row_modal: RowModalState = RowModalState {}
+    pub batch_edit_modal: BatchEditModalState = BatchEditModalState {}
+    pub confirm_modal: ConfirmModalState = ConfirmModalState {}
+    pub rename_tab_modal: RenameTabModal = RenameTabModal {}
+    pub transfer_modal: TransferModalState = TransferModalState.new()
+    pub is_loading: bool = false
+    pub loading_label: str = ""
+    pub next_job_id: u64 = 1u64
+    pub active_job_id: u64 = 0u64
+    pub loading_tick: u64 = 0u64
+    pub hover_target: HoverTarget = .None
+    pub context_menu: ContextMenuState = ContextMenuState {}
+}
+
+pub fn AppState.new(move saved: Vec<SavedConnection>) -> AppState {
+    let first = TabSession.new(1u64)
+    AppState {
+        tabs: [move first]
+        active_tab: 0u64
+        next_tab_id: 2u64
+        saved_connections: move saved
+        conn_form: ConnectionFormState.new()
+        transfer_modal: TransferModalState.new()
+    }
+}
+
+pub fn AppState.create_tab(mut s: AppState) -> u64 {
+    let id = s.next_tab_id
+    s.next_tab_id += 1u64
+    s.tabs.push(TabSession.new(id))
+    let idx = s.tabs.len() - 1u64
+    s.active_tab = idx
+    idx
+}
+
+pub fn AppState.select_tab(mut s: AppState, idx: u64) {
+    if idx < s.tabs.len() {
+        s.active_tab = idx
+    }
+}
+
+pub fn AppState.find_tab_index_by_id(s: AppState, tab_id: u64) -> Option<u64> {
+    for i in 0u64..s.tabs.len() {
+        if s.tabs.get_view(i) is .Some(t) && t.id == tab_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.close_tab(mut s: AppState, idx: u64) {
+    if s.tabs.len() == 0u64 || idx >= s.tabs.len() { return }
+    if s.tabs.len() == 1u64 {
+        let id = s.next_tab_id
+        s.next_tab_id += 1u64
+        s.tabs = [TabSession.new(id)]
+        s.active_tab = 0u64
+        return
+    }
+    let old = std.mem.take(mut s.tabs)
+    let out: Vec<TabSession> = Vec.with_capacity<TabSession>(old.len())
+    let i: u64 = 0u64
+    for t in move old {
+        if i != idx {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    s.tabs = move out
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1u64
+    }
+}
+
+// Messages emitted by UI controls
+pub enum Msg {
+    Noop
+    PollWorker
+    // Hover & context menu
+    SetHover(HoverTarget)
+    NativeRightClick
+    OpenContextMenu { target: HoverTarget, x: f32, y: f32 }
+    CloseContextMenu
+    // Tab bar
+    NewTab
+    SelectTab(u64)
+    CloseTab(u64)
+    CloseOtherTabs(u64)
+    DuplicateActiveTab
+    OpenRenameTab(u64)
+    RenameTabFieldChange(ui.FieldChange)
+    CommitRenameTab
+    CancelRenameTab
+    CycleTabNext
+    CycleTabPrev
+    // Connection form
+    ConnNameChange(ui.FieldChange)
+    ConnUriChange(ui.FieldChange)
+    ConnSearchChange(ui.FieldChange)
+    ConnTimeoutChange(ui.FieldChange)
+    SelectConnTag(str)
+    SelectConnColor(str)
+    SelectConnFilter(str)
+    ToggleConnAdvanced
+    CycleConnSsl
+    TestConnection
+    SaveFormConnection
+    ConnectFromForm
+    FillFromSaved(u64)
+    ConnectFromSaved(u64)
+    ConnectSavedInNewTab(u64)
+    ToggleFavoriteSaved(u64)
+    DeleteSaved(u64)
+    OpenEditSaved(u64)
+    // Edit saved connection modal
+    EditConnNameChange(ui.FieldChange)
+    EditConnUriChange(ui.FieldChange)
+    EditConnSelectTag(str)
+    EditConnSelectColor(str)
+    SaveEditConn
+    CancelEditConn
+    // Workspace / Sidebar
+    DisconnectActive
+    RefreshTables
+    SelectSchema(str)
+    TableSearchChange(ui.FieldChange)
+    ClickTable(u64)
+    OpenTableNewTab(u64)
+    OpenTableSubTab { tbl_idx: u64, sub: WorkspaceSubTab }
+    SelectSubTab(WorkspaceSubTab)
+    SelectViewMode(DataViewMode)
+    // Query filters
+    ToggleWhereMode
+    WhereChange(ui.FieldChange)
+    SelectChange(ui.FieldChange)
+    OrderChange(ui.FieldChange)
+    LimitChange(ui.FieldChange)
+    OffsetChange(ui.FieldChange)
+    RunFilterQuery
+    ResetFilters
+    PrevPage
+    NextPage
+    // SQL console
+    SqlChange(ui.FieldChange)
+    RunRawSql
+    // Row selection & CRUD
+    ToggleRowSelect { row: u64, shift: bool }
+    ToggleSelectAllRows
+    ClearRowSelection
+    OpenInsertRow
+    OpenEditRow(u64)
+    DuplicateRowInsert(u64)
+    RowModalFieldChange { idx: u64, change: ui.FieldChange }
+    SaveRowModal
+    CancelRowModal
+    // Batch edit modal
+    OpenBatchEditModal
+    BatchEditPickCol(u64)
+    BatchEditValueChange(ui.FieldChange)
+    SaveBatchEdit
+    CancelBatchEdit
+    // Confirm modal
+    OpenConfirmDropTable
+    OpenConfirmTruncateTable
+    OpenConfirmDeleteRow(u64)
+    OpenConfirmBatchDelete
+    ExecuteConfirmModal
+    CancelConfirmModal
+    // Transfer modal
+    OpenTransferModal
+    CloseTransferModal
+    TransferSourceChange(ui.FieldChange)
+    TransferTargetChange(ui.FieldChange)
+    TransferSchemaChange(ui.FieldChange)
+    TransferTablesChange(ui.FieldChange)
+    TransferSetMode(TransferMode)
+    TransferToggleFk
+    TransferPickSourceSaved(u64)
+    TransferPickTargetSaved(u64)
+    ExecuteTransfer
+}

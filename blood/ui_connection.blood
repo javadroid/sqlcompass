@@ -1,0 +1,404 @@
+/// Side-by-side connection screen: left panel "Connect" form, right panel "Saved Connections".
+namespace sqlcompass
+
+pub fn draw_connection_page(s: AppState, mut v: ui.View<Msg>) {
+    let f = s.conn_form
+    let root_st = v.style(ui.Style {
+        bg: .Some(bg_root())
+        pad: ui.Insets.xy(24.0, 20.0)
+    })
+    let header_border_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 }
+    })
+    let h1_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(20.0, ui.FACE_BOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(text_muted())
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let pg_pill_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        color: .Some(accent_green())
+        font: ui.Font.sized(10.0, ui.FACE_MONO)
+    })
+    let dim_pill_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        color: .Some(text_dim())
+        font: ui.Font.sized(10.0, ui.FACE_MONO)
+    })
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.all(20.0)
+    })
+    let section_title_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(12.0, ui.FACE_BOLD)
+    })
+    let field_label_st = v.style(ui.Style {
+        color: .Some(text_muted())
+        font: ui.Font.sized(10.0, ui.FACE_BOLD)
+    })
+    let save_ok_st = v.style(ui.Style {
+        bg: .Some(accent_green_dark().with_alpha(0.5))
+        border_w: 1.0
+        border: .Some(accent_green_mid())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 2.0)
+        color: .Some(accent_green())
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+
+    v.scroll("conn_scroll", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("conn_inner", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+            // Top Header Banner
+            v.row("conn_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, style: header_border_st }) { mut v =>
+                draw_compass_logo(mut v, "logo", 42.0)
+                v.col("conn_title_col", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("h1", "Connect to Database", h1_st)
+                    v.text("sub", "Paste connection string or select a saved connection to open in this tab", sub_st)
+                }
+                v.space()
+                v.row("engines", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("eng_lbl", "Native:", sub_st)
+                    v.text("eng_pg", "PostgreSQL", pg_pill_st)
+                    v.text("eng_my", "MySQL (soon)", dim_pill_st)
+                    v.text("eng_sl", "SQLite (soon)", dim_pill_st)
+                }
+            }
+
+            // Two-column grid: Left (Connect) | Right (Saved Connections)
+            let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: 7.0 }, ui.GridTrack.Fr { n: 5.0 }]
+            v.grid("conn_grid", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Start }, cols) { mut v =>
+                // ==================== LEFT PANEL: CONNECT ====================
+                v.col("left_connect", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+                    v.row("left_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("ltitle", "CONNECTION DETAILS", section_title_st)
+                        v.space()
+                        if f.save_notice.len() > 0u64 {
+                            v.text("saved_badge", f.save_notice, save_ok_st)
+                        }
+                    }
+
+                    // Connection Name
+                    v.col("name_group", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                        v.text("name_lbl", "CONNECTION NAME", field_label_st)
+                        let id = v.scope_id().child("name_input")
+                        let st = make_input_style(mut v, id)
+                        v.text_field("name_input", "Connection Name", f.name_field, .{ h: .Fixed { pt: 34.0 }, style: st }, |move c| Msg.ConnNameChange(move c))
+                    }
+
+                    // Environment Tag & Badge Color
+                    v.row("tag_color_row", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
+                        v.col("tag_group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            v.text("tag_lbl", "ENVIRONMENT TAG", field_label_st)
+                            v.row("tag_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                for i in 0u64..4u64 {
+                                    let tid = PRESET_TAGS[i]
+                                    let tlbl = PRESET_TAG_LABELS[i]
+                                    let tcol = color_from_hex(tag_default_hex(tid))
+                                    let selected = f.tag == tid
+                                    let tst = v.style(ui.Style {
+                                        bg: .Some(if selected { tcol.with_alpha(0.18) } else { bg_input() })
+                                        hover_bg: .Some(tcol.with_alpha(0.12))
+                                        border_w: 1.0
+                                        border: .Some(if selected { tcol } else { border_main() })
+                                        radius: 5.0
+                                        pad: ui.Insets.xy(9.0, 5.0)
+                                        color: .Some(if selected { tcol } else { text_muted() })
+                                        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                                    })
+                                    v.button_styled("tag_$tid", tlbl, tst, .SelectConnTag(tid))
+                                }
+                            }
+                        }
+                    }
+
+                    v.col("color_group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("color_lbl", "BADGE COLOR INDICATOR", field_label_st)
+                        v.row("color_dots", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            for i in 0u64..7u64 {
+                                let hex = PRESET_COLOR_HEX[i]
+                                let c = color_from_hex(hex)
+                                let active = std.text.lower(f.color_hex) == hex
+                                let sz: f32 = if active { 24.0 } else { 18.0 }
+                                let cst = v.style(ui.Style {
+                                    bg: .Some(c)
+                                    hover_bg: .Some(c.with_alpha(0.85))
+                                    radius: sz / 2.0
+                                    corners: .Circle
+                                    border_w: if active { 2.0 } else { 0.0 }
+                                    border: .Some(text_white())
+                                })
+                                v.button_box("col_$i", "", .Fixed { pt: sz }, .Fixed { pt: sz }, cst, .SelectConnColor(hex))
+                            }
+                        }
+                    }
+
+                    // URI / Connection String
+                    v.col("uri_group", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                        v.text("uri_lbl", "URI / CONNECTION STRING", field_label_st)
+                        let id = v.scope_id().child("uri_input")
+                        let st = make_mono_input_style(mut v, id)
+                        v.text_field("uri_input", "postgresql://user:password@localhost:5432/dbname", f.uri_field, .{ h: .Fixed { pt: 40.0 }, style: st }, |move c| Msg.ConnUriChange(move c))
+                    }
+
+                    // Primary Actions Row: Connect, Save to List, Test Connection
+                    v.row("action_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        let can_connect = f.uri_field.value.trim().len() > 0u64 && !s.is_loading
+                        let conn_btn_st = make_primary_btn_style(mut v, !can_connect)
+                        let save_btn_st = make_secondary_btn_style(mut v)
+                        let test_btn_st = make_secondary_btn_style(mut v)
+                        let conn_lbl = if s.is_loading { "Connecting..." } else { "Connect  ->" }
+                        let test_lbl = if s.is_loading { "Testing..." } else { "Test Connection" }
+                        v.button_styled("connect_btn", conn_lbl, conn_btn_st, .ConnectFromForm)
+                        v.button_styled("save_btn", "Save to List", save_btn_st, .SaveFormConnection)
+                        v.space()
+                        v.button_styled("test_btn", test_lbl, test_btn_st, .TestConnection)
+                    }
+
+                    // Test result banner
+                    if f.test_ok is .Some(ok) {
+                        let bg = if ok { accent_green_dark() } else { bg_danger_dark() }
+                        let bd = if ok { accent_green_mid() } else { accent_red() }
+                        let fg = if ok { accent_green() } else { text_danger_light() }
+                        let res_st = v.style(ui.Style {
+                            bg: .Some(bg)
+                            border_w: 1.0
+                            border: .Some(bd)
+                            radius: 6.0
+                            pad: ui.Insets.xy(12.0, 8.0)
+                            color: .Some(fg)
+                            font: ui.Font.sized(11.0, ui.FACE_MONO)
+                        })
+                        v.text("test_banner", f.test_msg, res_st)
+                    }
+
+                    // Advanced options toggle
+                    let adv_btn_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        color: .Some(accent_blue())
+                        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                        pad: ui.Insets.xy(0.0, 2.0)
+                    })
+                    let adv_lbl = if f.show_advanced { "Hide Advanced Options" } else { "Advanced Options" }
+                    v.button_styled("adv_toggle", adv_lbl, adv_btn_st, .ToggleConnAdvanced)
+
+                    if f.show_advanced {
+                        let adv_box_st = v.style(ui.Style {
+                            bg: .Some(bg_input())
+                            border_w: 1.0
+                            border: .Some(border_subtle())
+                            radius: 8.0
+                            pad: ui.Insets.all(12.0)
+                        })
+                        v.row("adv_panel", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: adv_box_st }) { mut v =>
+                            v.col("ssl_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("ssl_lbl", "SSL MODE", field_label_st)
+                                let sst = make_secondary_btn_style(mut v)
+                                v.button_styled("ssl_cycle", "sslmode: ${f.ssl_mode}", sst, .CycleConnSsl)
+                            }
+                            v.col("to_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("to_lbl", "CONNECT TIMEOUT (SEC)", field_label_st)
+                                let id = v.scope_id().child("to_input")
+                                let tst = make_mono_input_style(mut v, id)
+                                v.text_field("to_input", "10", f.timeout_field, .{ h: .Fixed { pt: 32.0 }, style: tst }, |move c| Msg.ConnTimeoutChange(move c))
+                            }
+                        }
+                    }
+
+                    // Connection error banner
+                    if f.conn_error.len() > 0u64 {
+                        let err_st = v.style(ui.Style {
+                            bg: .Some(bg_danger_dark())
+                            border_w: 1.0
+                            border: .Some(accent_red())
+                            radius: 8.0
+                            pad: ui.Insets.xy(12.0, 10.0)
+                            color: .Some(text_danger_light())
+                            font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                        })
+                        v.text("conn_err", "Connection Failed: ${f.conn_error}", err_st)
+                    }
+                }
+
+                // ==================== RIGHT PANEL: SAVED CONNECTIONS ====================
+                v.col("right_saved", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.row("saved_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("stitle", "SAVED CONNECTIONS (${s.saved_connections.len()})", section_title_st)
+                        v.space()
+                        let hint_st = v.style(ui.Style { color: .Some(text_dim()), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
+                        v.text("shint", "Fill or connect", hint_st)
+                    }
+
+                    // Search box
+                    let search_id = v.scope_id().child("saved_search")
+                    let search_st = make_input_style(mut v, search_id)
+                    v.text_field("saved_search", "Search by name, host, or tag...", f.search_field, .{ h: .Fixed { pt: 32.0 }, style: search_st }, |move c| Msg.ConnSearchChange(move c))
+
+                    // Quick filter pills
+                    let filter_keys: [str; 5] = ["all", "favorites", "development", "staging", "production"]
+                    let filter_lbls: [str; 5] = ["ALL", "* FAV", "DEV", "STAGING", "PROD"]
+                    v.row("saved_filters", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                        for i in 0u64..5u64 {
+                            let fk = filter_keys[i].clone()
+                            let active = f.filter_tag == fk
+                            let fst = v.style(ui.Style {
+                                bg: .Some(if active { accent_green_dark() } else { bg_input() })
+                                hover_bg: .Some(bg_hover())
+                                border_w: 1.0
+                                border: .Some(if active { accent_green_mid() } else { border_subtle() })
+                                radius: 4.0
+                                pad: ui.Insets.xy(8.0, 3.0)
+                                color: .Some(if active { accent_green() } else { text_muted() })
+                                font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                            })
+                            v.button_styled("flt_$fk", filter_lbls[i], fst, .SelectConnFilter(fk))
+                        }
+                    }
+
+                    // Filtered connection cards
+                    let indices = filter_connection_indices(s.saved_connections, f.search_field.value, f.filter_tag)
+                    if indices.len() == 0u64 {
+                        let empty_st = v.style(ui.Style {
+                            bg: .Some(bg_input())
+                            border_w: 1.0
+                            border: .Some(border_subtle())
+                            radius: 8.0
+                            pad: ui.Insets.all(20.0)
+                            color: .Some(text_muted())
+                            font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center)
+                        })
+                        let msg = if f.search_field.value.trim().len() > 0u64 {
+                            "No connections match your search."
+                        } else {
+                            "No saved connections yet. Fill in details on the left and click Save to List."
+                        }
+                        v.text("saved_empty", msg, empty_st)
+                    } else {
+                        let cur_uri_norm = std.text.lower(f.uri_field.value.trim())
+                        v.col("saved_list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            for idx in indices {
+                                let .Some(conn) = s.saved_connections.get_view(idx) else { continue }
+                                let tcol = color_from_hex(conn.color)
+                                let selected = std.text.lower(conn.connection_string.trim()) == cur_uri_norm && cur_uri_norm.len() > 0u64
+                                let card_bg = if selected { bg_hover() } else { bg_input() }
+                                let card_bd = if selected { accent_green() } else { border_main() }
+                                let scard_st = v.style(ui.Style {
+                                    bg: .Some(card_bg)
+                                    border_w: 1.0
+                                    border: .Some(card_bd)
+                                    radius: 8.0
+                                    clip_children: true
+                                })
+                                let stripe_st = v.style(ui.Style { bg: .Some(tcol) })
+                                let avatar_st = v.style(ui.Style {
+                                    bg: .Some(bg_card())
+                                    border_w: 1.0
+                                    border: .Some(tcol)
+                                    radius: 6.0
+                                    color: .Some(text_white())
+                                    font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center)
+                                })
+                                let cname_st = v.style(ui.Style {
+                                    bg: .Some(ui.Color.clear())
+                                    color: .Some(text_white())
+                                    font: ui.Font.sized(12.0, ui.FACE_BOLD)
+                                    pad: ui.Insets.zero()
+                                })
+                                let tag_st = v.style(ui.Style {
+                                    bg: .Some(tcol.with_alpha(0.18))
+                                    border_w: 1.0
+                                    border: .Some(tcol.with_alpha(0.5))
+                                    radius: 3.0
+                                    pad: ui.Insets.xy(4.0, 1.0)
+                                    color: .Some(tcol)
+                                    font: ui.Font.sized(9.0, ui.FACE_BOLD)
+                                })
+                                let curi_st = v.style(ui.Style {
+                                    color: .Some(text_muted())
+                                    font: ui.Font.sized(10.0, ui.FACE_MONO)
+                                })
+                                let icon_btn_st = v.style(ui.Style {
+                                    bg: .Some(ui.Color.clear())
+                                    hover_bg: .Some(bg_card())
+                                    radius: 4.0
+                                    pad: ui.Insets.xy(6.0, 3.0)
+                                    color: .Some(text_muted())
+                                    font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                                })
+                                let fav_st = v.style(ui.Style {
+                                    bg: .Some(ui.Color.clear())
+                                    hover_bg: .Some(bg_card())
+                                    radius: 4.0
+                                    pad: ui.Insets.xy(6.0, 3.0)
+                                    color: .Some(if conn.is_favorite { accent_green() } else { text_muted() })
+                                    font: ui.Font.sized(11.0, ui.FACE_BOLD)
+                                })
+                                let del_st = v.style(ui.Style {
+                                    bg: .Some(ui.Color.clear())
+                                    hover_bg: .Some(bg_danger_dark())
+                                    radius: 4.0
+                                    pad: ui.Insets.xy(6.0, 3.0)
+                                    color: .Some(text_muted())
+                                    font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                                })
+                                let go_btn_st = make_dark_green_btn_style(mut v)
+
+                                v.row_ix(idx, ui.Box { w: .Fill, h: .Hug, style: scard_st, align: .Center, gap: 0.0 }) { mut v =>
+                                    let cur_hover = s.hover_target
+                                    v.on_input { move ev =>
+                                        match ev.kind {
+                                            .Move => {
+                                                let tgt = HoverTarget.SavedConn(idx)
+                                                if cur_hover != tgt { ui.Reply.Send(Msg.SetHover(tgt)) } else { ui.Reply.Pass }
+                                            }
+                                            .Down { button: .Right, .. } => ui.Reply.Send(Msg.OpenContextMenu { target: .SavedConn(idx), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                                            _ => ui.Reply.Pass
+                                        }
+                                    }
+                                    v.rect("stripe", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: stripe_st })
+                                    v.row("card_body", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+                                        v.text_box("avatar", "PG", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, avatar_st)
+                                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                            v.row("title_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                                v.button_styled("fill_conn", truncate_text(conn.name, 22u64), cname_st, .FillFromSaved(idx))
+                                                if conn.tag.len() > 0u64 {
+                                                    v.text("ctag", tag_short_label(conn.tag), tag_st)
+                                                }
+                                            }
+                                            v.text("curi", truncate_text(conn.connection_string, 42u64), curi_st)
+                                        }
+                                        v.row("acts", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                                            v.button_styled("go", "Connect", go_btn_st, .ConnectFromSaved(idx))
+                                            v.button_styled("edit", "Ed", icon_btn_st, .OpenEditSaved(idx))
+                                            let star_lbl = if conn.is_favorite { "★" } else { "☆" }
+                                            v.button_styled("fav", star_lbl, fav_st, .ToggleFavoriteSaved(idx))
+                                            v.button_styled("del", "x", del_st, .DeleteSaved(idx))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

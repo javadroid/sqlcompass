@@ -1,0 +1,1543 @@
+/// Entry point, root view composition, and non-blocking UI message dispatcher for native Blood SQLCompass.
+/// All PostgreSQL network I/O runs on the dedicated background thread in `db_worker.blood`.
+namespace sqlcompass
+
+// ---------------------------------------------------------------------------
+// Root draw
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(bg_root()) })
+    v.stack("app_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("app_chrome", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_title_bar(s, mut v)
+            draw_tab_bar(s, mut v)
+            draw_loading_banner(s, mut v)
+            if s.tabs.get_view(s.active_tab) is .Some(tab) && tab.is_connected {
+                draw_workspace(s, mut v)
+                draw_status_bar(tab.clone(), s.is_loading, s.loading_label, mut v)
+            } else {
+                draw_connection_page(s, mut v)
+            }
+        }
+        draw_modals(s, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active tab & filter helpers (100% pure / no network I/O)
+// ---------------------------------------------------------------------------
+
+priv fn active_tab_uri(tab: TabSession) -> str {
+    match tab.active_conn {
+        .Some(c) => c.connection_string.clone()
+        .None => ""
+    }
+}
+
+priv fn active_tab_id(s: AppState) -> u64 {
+    match s.tabs.get_view(s.active_tab) {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+}
+
+/// Validates and resolves the active tab's WHERE clause.
+/// In JSON mode, compiles MongoDB-style JSON to PostgreSQL SQL and records any error/preview.
+pub fn resolve_where_clause(mut tab: TabSession) -> Option<str> {
+    if !tab.filter_is_json {
+        tab.filter_error = ""
+        tab.compiled_where_preview = ""
+        return .Some(tab.where_field.value.trim())
+    }
+    let compiled = try { compile_json_where(tab.where_field.value)? } catch {
+        e => {
+            tab.filter_error = e.message
+            tab.compiled_where_preview = ""
+            return .None
+        }
+    }
+    tab.filter_error = ""
+    tab.compiled_where_preview = compiled.clone()
+    .Some(compiled)
+}
+
+priv fn build_tab_filter(tab: TabSession, where_sql: str) -> QueryFilter {
+    let lim = std.num.parse_u64(tab.limit_field.value.trim()) ?? 50u64
+    let off = std.num.parse_u64(tab.offset_field.value.trim()) ?? 0u64
+    QueryFilter {
+        where_clause: where_sql.clone()
+        select_clause: tab.select_field.value.clone()
+        order_by: tab.order_field.value.clone()
+        limit: lim
+        offset: off
+    }
+}
+
+priv fn build_current_refresh_sql(mut tab: TabSession) -> str {
+    let .Some(tbl) = tab.active_table.clone() else { return "" }
+    let .Some(where_sql) = resolve_where_clause(mut tab) else { return "" }
+    build_table_data_sql(tbl.schema, tbl.name, build_tab_filter(tab, where_sql))
+}
+
+priv fn apply_table_bundle(mut tab: TabSession, tbl: TableInfo, move bundle: TableBundle, reset_filters: bool) {
+    tab.active_table = .Some(tbl.clone())
+    tab.clear_selection()
+    tab.filter_error = ""
+    tab.compiled_where_preview = ""
+    if reset_filters {
+        tab.where_field.set(if tab.filter_is_json { "{}" } else { "" })
+        tab.select_field.set("*")
+        tab.order_field.set("")
+        tab.limit_field.set("50")
+        tab.offset_field.set("0")
+    }
+    tab.table_data = move bundle.data
+    tab.structure = move bundle.structure
+    tab.indexes = move bundle.indexes
+    tab.foreign_keys = move bundle.foreign_keys
+    tab.indexes_loaded = false
+    tab.fks_loaded = false
+    tab.status_msg = ""
+    tab.status_is_err = false
+}
+
+priv fn collect_selected_rows(tab: TabSession, indices: Vec<u64>) -> Vec<Vec<Option<str>>> {
+    let out: Vec<Vec<Option<str>>> = []
+    for ri in indices {
+        if tab.table_data.rows.get_cloned(ri) is .Some(r) {
+            out.push(move r)
+        }
+    }
+    out
+}
+
+// Replace tab at `idx` cleanly without relying on Vec indexing mutation tricks
+priv fn update_tab_at(mut s: AppState, idx: u64, update: |mut TabSession| -> ()) {
+    let old = std.mem.take(mut s.tabs)
+    let out: Vec<TabSession> = Vec.with_capacity<TabSession>(old.len())
+    let i: u64 = 0u64
+    for t in move old {
+        if i == idx {
+            update(mut t)
+        }
+        out.push(move t)
+        i += 1u64
+    }
+    s.tabs = move out
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking worker dispatch & response polling
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_job(
+    mut s: AppState,
+    label: str,
+    tab_id: u64,
+    move kind: WorkerReqKind,
+    req_sink: std.sync.Sink<WorkerReq>,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    s.context_menu.open = false
+    let jid = s.next_job_id
+    s.next_job_id += 1u64
+    s.active_job_id = jid
+    s.is_loading = true
+    s.loading_label = label.clone()
+    let _ = req_sink.try_send(WorkerReq { job_id: jid, tab_id, kind: move kind })
+    cmds.after(std.time.millis(30i64), .PollWorker)
+}
+
+priv fn apply_worker_resp(
+    mut s: AppState,
+    move resp: WorkerResp,
+    req_sink: std.sync.Sink<WorkerReq>,
+    mut cmds: ui.Cmds<Msg>,
+)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    if resp.job_id == s.active_job_id {
+        s.is_loading = false
+        s.loading_label = ""
+    }
+    let tid = resp.tab_id
+    match move resp.kind {
+        .TestConnDone(res) => {
+            s.conn_form.test_ok = .Some(res.ok)
+            s.conn_form.test_msg = if res.ok {
+                "Connected (${res.latency_ms}ms) - ${truncate_text(res.version, 44u64)}"
+            } else {
+                res.error
+            }
+        }
+        .ConnectDone { uri, name, tag, color, bundle } => {
+            if !bundle.meta.ok {
+                s.conn_form.conn_error = bundle.meta.error
+                return
+            }
+            s.conn_form.conn_error = ""
+            let final_name = if name.trim().len() > 0u64 { name.trim() } else { bundle.meta.database.clone() }
+            let final_tag = if tag.len() > 0u64 { tag.clone() } else { "development" }
+            let final_color = if color.len() > 0u64 { color.clone() } else { tag_default_hex(final_tag) }
+            let saved_conn = SavedConnection {
+                id: ""
+                name: final_name
+                connection_string: uri.clone()
+                db_type: "postgresql"
+                tag: final_tag
+                color: final_color
+                last_connected_at: "${std.perf.now_ns()}"
+            }
+            s.saved_connections = upsert_connection(s.saved_connections, saved_conn)
+            let _ = write_connections(s.saved_connections)
+
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let old_tabs = std.mem.take(mut s.tabs)
+                let new_tabs: Vec<TabSession> = Vec.with_capacity<TabSession>(old_tabs.len())
+                let ti: u64 = 0u64
+                let boot_tables = move bundle.tables
+                let boot_first_tbl = bundle.first_table
+                let boot_first_bundle = move bundle.first_bundle
+                for t in move old_tabs {
+                    if ti == idx {
+                        t.is_connected = true
+                        t.active_conn = .Some(saved_conn.clone())
+                        t.server_version = bundle.meta.version.clone()
+                        t.latency_ms = bundle.meta.latency_ms
+                        t.conn_error = ""
+                        t.active_database = bundle.meta.database.clone()
+                        t.active_schema = bundle.first_schema.clone()
+                        t.schemas = bundle.meta.schemas.clone()
+                        t.databases = bundle.meta.databases.clone()
+                        t.tables = boot_tables.clone()
+                        if boot_first_tbl is .Some(first_tbl) {
+                            t.sub_tab = .Data
+                            apply_table_bundle(mut t, first_tbl, boot_first_bundle.clone(), true)
+                        }
+                    }
+                    new_tabs.push(move t)
+                    ti += 1u64
+                }
+                s.tabs = move new_tabs
+            }
+        }
+        .RefreshTablesDone { tables, error } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let tbls_copy = move tables
+                update_tab_at(mut s, idx) { mut t =>
+                    if error.len() > 0u64 {
+                        t.status_msg = error.clone()
+                        t.status_is_err = true
+                    } else {
+                        t.tables = tbls_copy.clone()
+                        t.status_msg = "Refreshed ${t.tables.len()} tables."
+                        t.status_is_err = false
+                    }
+                }
+            }
+        }
+        .SelectSchemaDone { schema, bundle } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let sb_tables = move bundle.tables
+                let sb_first_tbl = bundle.first_table
+                let sb_first_bundle = move bundle.first_bundle
+                let sb_ok = bundle.ok
+                let sb_err = bundle.error
+                update_tab_at(mut s, idx) { mut t =>
+                    if sb_ok {
+                        t.active_schema = schema.clone()
+                        t.tables = sb_tables.clone()
+                        match sb_first_tbl {
+                            .Some(first) => {
+                                t.sub_tab = .Data
+                                apply_table_bundle(mut t, first, sb_first_bundle.clone(), true)
+                            }
+                            .None => {
+                                t.active_table = .None
+                                t.clear_selection()
+                                t.table_data = QueryResult {}
+                                t.structure = []
+                                t.indexes = []
+                                t.foreign_keys = []
+                                t.indexes_loaded = false
+                                t.fks_loaded = false
+                            }
+                        }
+                    } else {
+                        t.status_msg = sb_err.clone()
+                        t.status_is_err = true
+                    }
+                }
+            }
+        }
+        .LoadTableDone { table, bundle, open_new_tab, target_sub_tab } => {
+            if open_new_tab {
+                let src_idx = s.find_tab_index_by_id(tid) ?? s.active_tab
+                if s.tabs.get_view(src_idx) is .Some(cur) && cur.is_connected {
+                    let new_id = s.next_tab_id
+                    s.next_tab_id += 1u64
+                    let nt = TabSession.new(new_id)
+                    nt.is_connected = true
+                    nt.active_conn = cur.active_conn.clone()
+                    nt.server_version = cur.server_version.clone()
+                    nt.latency_ms = cur.latency_ms
+                    nt.active_database = cur.active_database.clone()
+                    nt.active_schema = cur.active_schema.clone()
+                    nt.schemas = cur.schemas.clone()
+                    nt.databases = cur.databases.clone()
+                    nt.tables = cur.tables.clone()
+                    nt.sub_tab = target_sub_tab
+                    apply_table_bundle(mut nt, table, move bundle, true)
+                    s.tabs.push(move nt)
+                    s.active_tab = s.tabs.len() - 1u64
+                }
+            } else if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let tbl_for_lazy = table.clone()
+                let b_copy = move bundle
+                let lazy_uri = ""
+                update_tab_at(mut s, idx) { mut t =>
+                    lazy_uri = active_tab_uri(t)
+                    t.sub_tab = target_sub_tab
+                    apply_table_bundle(mut t, table.clone(), b_copy.clone(), true)
+                }
+                if lazy_uri.len() > 0u64 {
+                    if target_sub_tab is .Indexes {
+                        dispatch_job(
+                            mut s,
+                            "Loading indexes for ${tbl_for_lazy.name}",
+                            tid,
+                            .FetchIndexes { uri: lazy_uri, schema: tbl_for_lazy.schema, table_name: tbl_for_lazy.name },
+                            req_sink,
+                            mut cmds,
+                        )
+                    } else if target_sub_tab is .ForeignKeys {
+                        dispatch_job(
+                            mut s,
+                            "Loading foreign keys for ${tbl_for_lazy.name}",
+                            tid,
+                            .FetchForeignKeys { uri: lazy_uri, schema: tbl_for_lazy.schema, table_name: tbl_for_lazy.name },
+                            req_sink,
+                            mut cmds,
+                        )
+                    }
+                }
+            }
+        }
+        .FetchIndexesDone { table_name, indexes, error } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let ix_copy = move indexes
+                update_tab_at(mut s, idx) { mut t =>
+                    if t.active_table is .Some(tbl) && tbl.name == table_name {
+                        if error.len() > 0u64 {
+                            t.status_msg = error.clone()
+                            t.status_is_err = true
+                        } else {
+                            t.indexes = ix_copy.clone()
+                            t.indexes_loaded = true
+                        }
+                    }
+                }
+            }
+        }
+        .FetchForeignKeysDone { table_name, foreign_keys, error } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let fk_copy = move foreign_keys
+                update_tab_at(mut s, idx) { mut t =>
+                    if t.active_table is .Some(tbl) && tbl.name == table_name {
+                        if error.len() > 0u64 {
+                            t.status_msg = error.clone()
+                            t.status_is_err = true
+                        } else {
+                            t.foreign_keys = fk_copy.clone()
+                            t.fks_loaded = true
+                        }
+                    }
+                }
+            }
+        }
+        .FilterDataDone(qr) => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let qr_copy = move qr
+                update_tab_at(mut s, idx) { mut t =>
+                    t.table_data = qr_copy.clone()
+                    t.clear_selection()
+                }
+            }
+        }
+        .RawSqlDone(qr) => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let qr_copy = move qr
+                update_tab_at(mut s, idx) { mut t =>
+                    t.sql_result = qr_copy.clone()
+                }
+            }
+        }
+        .SaveRowDone { is_edit, ok, error, refreshed } => {
+            if ok {
+                s.row_modal.open = false
+                s.row_modal.error_msg = ""
+                if s.find_tab_index_by_id(tid) is .Some(idx) {
+                    let ref_copy = move refreshed
+                    update_tab_at(mut s, idx) { mut t =>
+                        if ref_copy is .Some(qr) {
+                            t.table_data = qr.clone()
+                            t.clear_selection()
+                        }
+                        t.status_msg = if is_edit { "Row updated." } else { "Row inserted." }
+                        t.status_is_err = false
+                    }
+                }
+            } else {
+                s.row_modal.error_msg = error
+            }
+        }
+        .DeleteRowDone { ok, error, refreshed } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let ref_copy = move refreshed
+                update_tab_at(mut s, idx) { mut t =>
+                    if !ok {
+                        t.status_msg = error.clone()
+                        t.status_is_err = true
+                    } else {
+                        if ref_copy is .Some(qr) {
+                            t.table_data = qr.clone()
+                            t.clear_selection()
+                        }
+                        t.status_msg = "Deleted row."
+                        t.status_is_err = false
+                    }
+                }
+            }
+        }
+        .BatchDeleteDone { res, refreshed } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let ref_copy = move refreshed
+                update_tab_at(mut s, idx) { mut t =>
+                    if !res.ok {
+                        t.status_msg = res.error.clone()
+                        t.status_is_err = true
+                    } else {
+                        if ref_copy is .Some(qr) {
+                            t.table_data = qr.clone()
+                            t.clear_selection()
+                        }
+                        t.status_msg = "Deleted ${res.count} row(s)."
+                        t.status_is_err = false
+                    }
+                }
+            }
+        }
+        .BatchUpdateDone { res, refreshed } => {
+            if res.ok {
+                s.batch_edit_modal.open = false
+                s.batch_edit_modal.error_msg = ""
+                if s.find_tab_index_by_id(tid) is .Some(idx) {
+                    let ref_copy = move refreshed
+                    update_tab_at(mut s, idx) { mut t =>
+                        if ref_copy is .Some(qr) {
+                            t.table_data = qr.clone()
+                            t.clear_selection()
+                        }
+                        t.status_msg = "Updated ${res.count} row(s)."
+                        t.status_is_err = false
+                    }
+                }
+            } else {
+                s.batch_edit_modal.error_msg = res.error
+            }
+        }
+        .DropTableDone { table_name, ok, error, tables } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let tbls_copy = move tables
+                update_tab_at(mut s, idx) { mut t =>
+                    if !ok {
+                        t.status_msg = error.clone()
+                        t.status_is_err = true
+                    } else {
+                        t.tables = tbls_copy.clone()
+                        t.active_table = .None
+                        t.clear_selection()
+                        t.indexes_loaded = false
+                        t.fks_loaded = false
+                        t.status_msg = "Dropped table $table_name."
+                        t.status_is_err = false
+                    }
+                }
+            }
+        }
+        .TruncateTableDone { table_name, ok, error, refreshed } => {
+            if s.find_tab_index_by_id(tid) is .Some(idx) {
+                let ref_copy = move refreshed
+                update_tab_at(mut s, idx) { mut t =>
+                    if !ok {
+                        t.status_msg = error.clone()
+                        t.status_is_err = true
+                    } else {
+                        if ref_copy is .Some(qr) {
+                            t.table_data = qr.clone()
+                            t.clear_selection()
+                        }
+                        t.status_msg = "Truncated table $table_name."
+                        t.status_is_err = false
+                    }
+                }
+            }
+        }
+        .TransferDone(sum) => {
+            s.transfer_modal.status_msg = sum.message
+            s.transfer_modal.is_err = !sum.ok
+        }
+    }
+}
+
+priv fn maybe_dispatch_lazy_subtab(
+    mut s: AppState,
+    sub: WorkspaceSubTab,
+    req_sink: std.sync.Sink<WorkerReq>,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    let tid = active_tab_id(s)
+    let uri = ""
+    let schema = ""
+    let tname = ""
+    let need_idx = false
+    let need_fk = false
+    if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
+        uri = active_tab_uri(t)
+        schema = tbl.schema.clone()
+        tname = tbl.name.clone()
+        if sub is .Indexes && !t.indexes_loaded { need_idx = true }
+        if sub is .ForeignKeys && !t.fks_loaded { need_fk = true }
+    }
+    if uri.len() == 0u64 { return }
+    if need_idx {
+        dispatch_job(
+            mut s,
+            "Loading indexes for $tname",
+            tid,
+            .FetchIndexes { uri, schema, table_name: tname },
+            req_sink,
+            mut cmds,
+        )
+    } else if need_fk {
+        dispatch_job(
+            mut s,
+            "Loading foreign keys for $tname",
+            tid,
+            .FetchForeignKeys { uri, schema, table_name: tname },
+            req_sink,
+            mut cmds,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message handler (ZERO network capabilities — enforced by compiler)
+// ---------------------------------------------------------------------------
+
+pub fn handle_msg(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    req_sink: std.sync.Sink<WorkerReq>,
+    resp_ch: std.sync.Channel<WorkerResp>,
+)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, WinIcon }
+{
+    match move msg {
+        .Noop => ()
+
+        .PollWorker => {
+            loop {
+                match resp_ch.try_recv() {
+                    .Ok(resp) => apply_worker_resp(mut s, move resp, req_sink, mut cmds)
+                    .Err(_) => break
+                }
+            }
+            s.loading_tick += 1u64
+            if s.is_loading {
+                cmds.after(std.time.millis(30i64), .PollWorker)
+            }
+        }
+
+        // --- Hover & Context menu ---
+        .SetHover(h) => {
+            s.hover_target = h
+        }
+        .NativeRightClick => {
+            if WinIcon.take_right_click() != 0 {
+                let rx = WinIcon.right_click_x()
+                let ry = WinIcon.right_click_y()
+                s.context_menu = ContextMenuState {
+                    open: true
+                    target: s.hover_target
+                    x: rx
+                    y: ry
+                }
+            }
+        }
+        .OpenContextMenu { target, x, y } => {
+            s.context_menu = ContextMenuState { open: true, target, x, y }
+        }
+        .CloseContextMenu => {
+            s.context_menu.open = false
+        }
+
+        // --- Tab bar ---
+        .NewTab => {
+            s.context_menu.open = false
+            let _ = s.create_tab()
+        }
+        .SelectTab(idx) => {
+            s.context_menu.open = false
+            s.select_tab(idx)
+        }
+        .CloseTab(idx) => {
+            s.context_menu.open = false
+            s.close_tab(idx)
+        }
+        .CloseOtherTabs(keep_idx) => {
+            s.context_menu.open = false
+            if keep_idx < s.tabs.len() {
+                if s.tabs.get_cloned(keep_idx) is .Some(keep) {
+                    s.tabs = [move keep]
+                    s.active_tab = 0u64
+                }
+            }
+        }
+        .CycleTabNext => {
+            if s.tabs.len() > 1u64 {
+                s.active_tab = (s.active_tab + 1u64) % s.tabs.len()
+            }
+        }
+        .CycleTabPrev => {
+            if s.tabs.len() > 1u64 {
+                s.active_tab = (s.active_tab + s.tabs.len() - 1u64) % s.tabs.len()
+            }
+        }
+        .DuplicateActiveTab => {
+            s.context_menu.open = false
+            if s.tabs.get_cloned(s.active_tab) is .Some(src) {
+                let id = s.next_tab_id
+                s.next_tab_id += 1u64
+                src.id = id
+                src.custom_title = "${src.display_title()} (Copy)"
+                s.tabs.push(move src)
+                s.active_tab = s.tabs.len() - 1u64
+            }
+        }
+        .OpenRenameTab(idx) => {
+            s.context_menu.open = false
+            if s.tabs.get_view(idx) is .Some(t) {
+                let tf = ui.TextField {}
+                tf.set(t.display_title())
+                s.rename_tab_modal = RenameTabModal { open: true, tab_index: idx, title_field: tf }
+            }
+        }
+        .RenameTabFieldChange(change) => {
+            let _ = s.rename_tab_modal.title_field.apply_change(change)
+        }
+        .CommitRenameTab => {
+            let idx = s.rename_tab_modal.tab_index
+            let title = s.rename_tab_modal.title_field.value.trim()
+            if title.len() > 0u64 {
+                update_tab_at(mut s, idx) { mut t =>
+                    t.custom_title = title.clone()
+                }
+            }
+            s.rename_tab_modal.open = false
+        }
+        .CancelRenameTab => {
+            s.rename_tab_modal.open = false
+        }
+
+        // --- Connection form ---
+        .ConnNameChange(change) => { let _ = s.conn_form.name_field.apply_change(change) }
+        .ConnUriChange(change) => { let _ = s.conn_form.uri_field.apply_change(change) }
+        .ConnSearchChange(change) => { let _ = s.conn_form.search_field.apply_change(change) }
+        .ConnTimeoutChange(change) => { let _ = s.conn_form.timeout_field.apply_change(change) }
+        .SelectConnTag(tag) => {
+            s.conn_form.tag = tag.clone()
+            s.conn_form.color_hex = tag_default_hex(tag)
+        }
+        .SelectConnColor(hex) => { s.conn_form.color_hex = hex }
+        .SelectConnFilter(flt) => { s.conn_form.filter_tag = flt }
+        .ToggleConnAdvanced => { s.conn_form.show_advanced = !s.conn_form.show_advanced }
+        .CycleConnSsl => {
+            s.conn_form.ssl_mode = if s.conn_form.ssl_mode == "prefer" { "require" }
+                else if s.conn_form.ssl_mode == "require" { "disable" }
+                else { "prefer" }
+        }
+        .TestConnection => {
+            if s.is_loading { return }
+            let uri = apply_uri_options(
+                s.conn_form.uri_field.value,
+                s.conn_form.ssl_mode,
+                s.conn_form.timeout_field.value,
+            )
+            dispatch_job(mut s, "Testing connection", active_tab_id(s), .TestConn { uri }, req_sink, mut cmds)
+        }
+        .SaveFormConnection => {
+            let uri = s.conn_form.uri_field.value.trim()
+            if uri.len() == 0u64 { return }
+            let name = if s.conn_form.name_field.value.trim().len() > 0u64 {
+                s.conn_form.name_field.value.trim()
+            } else {
+                "Database"
+            }
+            let conn = SavedConnection {
+                id: ""
+                name
+                connection_string: uri
+                db_type: "postgresql"
+                tag: s.conn_form.tag.clone()
+                color: s.conn_form.color_hex.clone()
+            }
+            s.saved_connections = upsert_connection(s.saved_connections, conn)
+            let _ = write_connections(s.saved_connections)
+            s.conn_form.save_notice = "Saved!"
+        }
+        .ConnectFromForm => {
+            if s.is_loading { return }
+            let uri = apply_uri_options(
+                s.conn_form.uri_field.value,
+                s.conn_form.ssl_mode,
+                s.conn_form.timeout_field.value,
+            ).trim()
+            if uri.len() == 0u64 {
+                s.conn_form.conn_error = "Please enter a connection URI."
+                return
+            }
+            let label_name = if s.conn_form.name_field.value.trim().len() > 0u64 {
+                s.conn_form.name_field.value.trim()
+            } else {
+                "database"
+            }
+            dispatch_job(
+                mut s,
+                "Connecting to $label_name",
+                active_tab_id(s),
+                .Connect {
+                    uri
+                    name: s.conn_form.name_field.value.clone()
+                    tag: s.conn_form.tag.clone()
+                    color: s.conn_form.color_hex.clone()
+                },
+                req_sink,
+                mut cmds,
+            )
+        }
+        .FillFromSaved(idx) => {
+            s.context_menu.open = false
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                s.conn_form.name_field.set(c.name)
+                s.conn_form.uri_field.set(c.connection_string)
+                s.conn_form.tag = c.tag.clone()
+                s.conn_form.color_hex = c.color.clone()
+            }
+        }
+        .ConnectFromSaved(idx) => {
+            s.context_menu.open = false
+            if s.is_loading { return }
+            if s.saved_connections.get_cloned(idx) is .Some(c) {
+                dispatch_job(
+                    mut s,
+                    "Connecting to ${c.name}",
+                    active_tab_id(s),
+                    .Connect { uri: c.connection_string, name: c.name, tag: c.tag, color: c.color },
+                    req_sink,
+                    mut cmds,
+                )
+            }
+        }
+        .ConnectSavedInNewTab(ci) => {
+            s.context_menu.open = false
+            if s.is_loading { return }
+            if s.saved_connections.get_cloned(ci) is .Some(c) {
+                let _ = s.create_tab()
+                dispatch_job(
+                    mut s,
+                    "Connecting to ${c.name}",
+                    active_tab_id(s),
+                    .Connect { uri: c.connection_string, name: c.name, tag: c.tag, color: c.color },
+                    req_sink,
+                    mut cmds,
+                )
+            }
+        }
+        .ToggleFavoriteSaved(idx) => {
+            s.context_menu.open = false
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                let id = c.id.clone()
+                s.saved_connections = toggle_favorite_by_id(s.saved_connections, id)
+                let _ = write_connections(s.saved_connections)
+            }
+        }
+        .DeleteSaved(idx) => {
+            s.context_menu.open = false
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                let id = c.id.clone()
+                s.saved_connections = remove_connection_by_id(s.saved_connections, id)
+                let _ = write_connections(s.saved_connections)
+            }
+        }
+        .OpenEditSaved(idx) => {
+            s.context_menu.open = false
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                let nf = ui.TextField {}
+                nf.set(c.name)
+                let uf = ui.TextField {}
+                uf.set(c.connection_string)
+                s.edit_conn_modal = EditConnModal {
+                    open: true
+                    id: c.id.clone()
+                    name_field: nf
+                    uri_field: uf
+                    tag: c.tag.clone()
+                    color_hex: c.color.clone()
+                    is_favorite: c.is_favorite
+                }
+            }
+        }
+        .EditConnNameChange(change) => { let _ = s.edit_conn_modal.name_field.apply_change(change) }
+        .EditConnUriChange(change) => { let _ = s.edit_conn_modal.uri_field.apply_change(change) }
+        .EditConnSelectTag(tag) => {
+            s.edit_conn_modal.tag = tag.clone()
+            s.edit_conn_modal.color_hex = tag_default_hex(tag)
+        }
+        .EditConnSelectColor(hex) => { s.edit_conn_modal.color_hex = hex }
+        .SaveEditConn => {
+            let updated = SavedConnection {
+                id: s.edit_conn_modal.id.clone()
+                name: s.edit_conn_modal.name_field.value.trim()
+                connection_string: s.edit_conn_modal.uri_field.value.trim()
+                db_type: "postgresql"
+                tag: s.edit_conn_modal.tag.clone()
+                color: s.edit_conn_modal.color_hex.clone()
+                is_favorite: s.edit_conn_modal.is_favorite
+            }
+            s.saved_connections = replace_connection_by_id(s.saved_connections, updated)
+            let _ = write_connections(s.saved_connections)
+            s.edit_conn_modal.open = false
+        }
+        .CancelEditConn => { s.edit_conn_modal.open = false }
+
+        // --- Workspace / Sidebar ---
+        .DisconnectActive => {
+            s.context_menu.open = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let id = t.id
+                t = TabSession.new(id)
+            }
+        }
+        .RefreshTables => {
+            let uri = ""
+            let schema = ""
+            let tid = active_tab_id(s)
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                uri = active_tab_uri(t)
+                schema = t.active_schema.clone()
+            }
+            if uri.len() > 0u64 {
+                dispatch_job(mut s, "Refreshing tables", tid, .RefreshTables { uri, schema }, req_sink, mut cmds)
+            }
+        }
+        .SelectSchema(schema) => {
+            let uri = ""
+            let tid = active_tab_id(s)
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                uri = active_tab_uri(t)
+            }
+            if uri.len() > 0u64 {
+                dispatch_job(mut s, "Loading schema $schema", tid, .SelectSchema { uri, schema }, req_sink, mut cmds)
+            }
+        }
+        .TableSearchChange(change) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let _ = t.table_search_field.apply_change(change)
+            }
+        }
+        .ClickTable(tbl_idx) => {
+            s.context_menu.open = false
+            let now = std.perf.now_ns()
+            let open_new = false
+            let target_tbl: Option<TableInfo> = .None
+            let uri = ""
+            let tid = active_tab_id(s)
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                uri = active_tab_uri(t)
+                if t.tables.get_cloned(tbl_idx) is .Some(tbl) {
+                    let delta = if now >= t.last_click_ns { now - t.last_click_ns } else { 999_999_999u64 }
+                    open_new = t.last_click_table == tbl.name && delta < 400_000_000u64
+                    target_tbl = .Some(move tbl)
+                }
+            }
+            if uri.len() > 0u64 && target_tbl is .Some(tbl) {
+                let tname = tbl.name.clone()
+                if !open_new {
+                    let idx = s.active_tab
+                    update_tab_at(mut s, idx) { mut t =>
+                        t.last_click_table = tname.clone()
+                        t.last_click_ns = now
+                    }
+                }
+                let lbl = if open_new { "Opening $tname in new tab" } else { "Loading table $tname" }
+                dispatch_job(
+                    mut s,
+                    lbl,
+                    tid,
+                    .LoadTable { uri, table: move tbl, open_new_tab: open_new, target_sub_tab: .Data },
+                    req_sink,
+                    mut cmds,
+                )
+            }
+        }
+        .OpenTableNewTab(tbl_idx) => {
+            s.context_menu.open = false
+            let uri = ""
+            let tid = active_tab_id(s)
+            let target: Option<TableInfo> = match s.tabs.get_view(s.active_tab) {
+                .Some(t) => {
+                    uri = active_tab_uri(t)
+                    t.tables.get_cloned(tbl_idx)
+                }
+                .None => .None
+            }
+            if uri.len() > 0u64 && target is .Some(tbl) {
+                let tname = tbl.name.clone()
+                dispatch_job(
+                    mut s,
+                    "Opening $tname in new tab",
+                    tid,
+                    .LoadTable { uri, table: move tbl, open_new_tab: true, target_sub_tab: .Data },
+                    req_sink,
+                    mut cmds,
+                )
+            }
+        }
+        .OpenTableSubTab { tbl_idx, sub } => {
+            s.context_menu.open = false
+            let uri = ""
+            let tid = active_tab_id(s)
+            let target: Option<TableInfo> = .None
+            let same_table = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                uri = active_tab_uri(t)
+                if t.tables.get_cloned(tbl_idx) is .Some(tbl) {
+                    if t.active_table is .Some(cur) && cur.name == tbl.name && cur.schema == tbl.schema {
+                        same_table = true
+                    }
+                    target = .Some(move tbl)
+                }
+            }
+            if same_table {
+                let idx = s.active_tab
+                update_tab_at(mut s, idx) { mut t => t.sub_tab = sub }
+                maybe_dispatch_lazy_subtab(mut s, sub, req_sink, mut cmds)
+            } else if uri.len() > 0u64 && target is .Some(tbl) {
+                let tname = tbl.name.clone()
+                dispatch_job(
+                    mut s,
+                    "Loading table $tname",
+                    tid,
+                    .LoadTable { uri, table: move tbl, open_new_tab: false, target_sub_tab: sub },
+                    req_sink,
+                    mut cmds,
+                )
+            }
+        }
+        .SelectSubTab(st) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.sub_tab = st }
+            maybe_dispatch_lazy_subtab(mut s, st, req_sink, mut cmds)
+        }
+        .SelectViewMode(vm) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.view_mode = vm }
+        }
+
+        // --- Query filters ---
+        .ToggleWhereMode => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                t.filter_is_json = !t.filter_is_json
+                t.filter_error = ""
+                t.compiled_where_preview = ""
+                if t.filter_is_json && t.where_field.value.trim().len() == 0u64 {
+                    t.where_field.set("{}")
+                }
+            }
+        }
+        .WhereChange(change) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let _ = t.where_field.apply_change(change)
+                t.filter_error = ""
+            }
+        }
+        .SelectChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.select_field.apply_change(change) } }
+        .OrderChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.order_field.apply_change(change) } }
+        .LimitChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.limit_field.apply_change(change) } }
+        .OffsetChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.offset_field.apply_change(change) } }
+        .RunFilterQuery => {
+            let uri = ""
+            let sql = ""
+            let tid = active_tab_id(s)
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                uri = active_tab_uri(t)
+                sql = build_current_refresh_sql(mut t)
+            }
+            if uri.len() > 0u64 && sql.len() > 0u64 {
+                dispatch_job(mut s, "Running query filter", tid, .RunFilter { uri, sql }, req_sink, mut cmds)
+            }
+        }
+        .ResetFilters => {
+            let uri = ""
+            let sql = ""
+            let tid = active_tab_id(s)
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                t.where_field.set(if t.filter_is_json { "{}" } else { "" })
+                t.filter_error = ""
+                t.compiled_where_preview = ""
+                t.select_field.set("*")
+                t.order_field.set("")
+                t.limit_field.set("50")
+                t.offset_field.set("0")
+                uri = active_tab_uri(t)
+                sql = build_current_refresh_sql(mut t)
+            }
+            if uri.len() > 0u64 && sql.len() > 0u64 {
+                dispatch_job(mut s, "Reloading table", tid, .RunFilter { uri, sql }, req_sink, mut cmds)
+            }
+        }
+        .PrevPage => {
+            let uri = ""
+            let sql = ""
+            let tid = active_tab_id(s)
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                if resolve_where_clause(mut t) is .Some(where_sql) {
+                    let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
+                    let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
+                    let next_off = if off > lim { off - lim } else { 0u64 }
+                    t.offset_field.set("$next_off")
+                    if t.active_table is .Some(tbl) {
+                        uri = active_tab_uri(t)
+                        sql = build_table_data_sql(tbl.schema, tbl.name, build_tab_filter(t, where_sql))
+                    }
+                }
+            }
+            if uri.len() > 0u64 && sql.len() > 0u64 {
+                dispatch_job(mut s, "Loading previous page", tid, .RunFilter { uri, sql }, req_sink, mut cmds)
+            }
+        }
+        .NextPage => {
+            let uri = ""
+            let sql = ""
+            let tid = active_tab_id(s)
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                if resolve_where_clause(mut t) is .Some(where_sql) {
+                    let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
+                    let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
+                    let next_off = off + lim
+                    t.offset_field.set("$next_off")
+                    if t.active_table is .Some(tbl) {
+                        uri = active_tab_uri(t)
+                        sql = build_table_data_sql(tbl.schema, tbl.name, build_tab_filter(t, where_sql))
+                    }
+                }
+            }
+            if uri.len() > 0u64 && sql.len() > 0u64 {
+                dispatch_job(mut s, "Loading next page", tid, .RunFilter { uri, sql }, req_sink, mut cmds)
+            }
+        }
+
+        // --- SQL Console ---
+        .SqlChange(change) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => let _ = t.sql_field.apply_change(change) }
+        }
+        .RunRawSql => {
+            let uri = ""
+            let sql = ""
+            let tid = active_tab_id(s)
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                uri = active_tab_uri(t)
+                sql = t.sql_field.value.trim()
+            }
+            if uri.len() > 0u64 && sql.len() > 0u64 {
+                dispatch_job(mut s, "Executing SQL query", tid, .RunRawSql { uri, sql }, req_sink, mut cmds)
+            }
+        }
+
+        // --- Row selection & CRUD ---
+        .ToggleRowSelect { row, shift } => {
+            s.context_menu.open = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                if shift { t.select_row_range(row) } else { t.toggle_row_selection(row) }
+            }
+        }
+        .ToggleSelectAllRows => {
+            s.context_menu.open = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.toggle_select_all() }
+        }
+        .ClearRowSelection => {
+            s.context_menu.open = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.clear_selection() }
+        }
+        .OpenInsertRow => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                let cnames: Vec<str> = []
+                let ctypes: Vec<str> = []
+                let cpks: Vec<bool> = []
+                let fields: Vec<ui.TextField> = []
+                for c in t.structure {
+                    cnames.push(c.name.clone())
+                    ctypes.push(c.data_type.clone())
+                    cpks.push(c.is_primary_key)
+                    fields.push(ui.TextField {})
+                }
+                s.row_modal = RowModalState {
+                    open: true
+                    is_edit: false
+                    col_names: move cnames
+                    col_types: move ctypes
+                    col_is_pk: move cpks
+                    fields: move fields
+                }
+            }
+        }
+        .OpenEditRow(ri) => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                if t.table_data.rows.get_view(ri) is .Some(row) {
+                    let cnames: Vec<str> = []
+                    let ctypes: Vec<str> = []
+                    let cpks: Vec<bool> = []
+                    let fields: Vec<ui.TextField> = []
+                    for c in t.structure {
+                        cnames.push(c.name.clone())
+                        ctypes.push(c.data_type.clone())
+                        cpks.push(c.is_primary_key)
+                        let tf = ui.TextField {}
+                        if find_row_cell_by_col(c.name, t.table_data.columns, row.clone()) is .Some(val) {
+                            tf.set(val)
+                        }
+                        fields.push(move tf)
+                    }
+                    s.row_modal = RowModalState {
+                        open: true
+                        is_edit: true
+                        row_index: ri
+                        col_names: move cnames
+                        col_types: move ctypes
+                        col_is_pk: move cpks
+                        fields: move fields
+                    }
+                }
+            }
+        }
+        .DuplicateRowInsert(ri) => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                if t.table_data.rows.get_view(ri) is .Some(row) {
+                    let cnames: Vec<str> = []
+                    let ctypes: Vec<str> = []
+                    let cpks: Vec<bool> = []
+                    let fields: Vec<ui.TextField> = []
+                    for c in t.structure {
+                        cnames.push(c.name.clone())
+                        ctypes.push(c.data_type.clone())
+                        cpks.push(c.is_primary_key)
+                        let tf = ui.TextField {}
+                        if !c.is_primary_key {
+                            if find_row_cell_by_col(c.name, t.table_data.columns, row.clone()) is .Some(val) {
+                                tf.set(val)
+                            }
+                        }
+                        fields.push(move tf)
+                    }
+                    s.row_modal = RowModalState {
+                        open: true
+                        is_edit: false
+                        col_names: move cnames
+                        col_types: move ctypes
+                        col_is_pk: move cpks
+                        fields: move fields
+                    }
+                }
+            }
+        }
+        .RowModalFieldChange { idx: fi, change } => {
+            let old = std.mem.take(mut s.row_modal.fields)
+            let out: Vec<ui.TextField> = Vec.with_capacity<ui.TextField>(old.len())
+            let i: u64 = 0u64
+            for f in move old {
+                if i == fi { let _ = f.apply_change(change) }
+                out.push(move f)
+                i += 1u64
+            }
+            s.row_modal.fields = move out
+        }
+        .SaveRowModal => {
+            if s.is_loading { return }
+            let vals: Vec<str> = []
+            for f in s.row_modal.fields { vals.push(f.value.clone()) }
+            let is_edit = s.row_modal.is_edit
+            let ri = s.row_modal.row_index
+            let uri = ""
+            let sql_opt: Option<str> = .None
+            let refresh_sql = ""
+            let tid = active_tab_id(s)
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                uri = active_tab_uri(t)
+                sql_opt = if is_edit {
+                    match t.table_data.rows.get_view(ri) {
+                        .Some(old_r) => build_update_sql(tbl.schema, tbl.name, t.structure, old_r.clone(), vals, t.table_data.columns)
+                        .None => .None
+                    }
+                } else {
+                    build_insert_sql(tbl.schema, tbl.name, t.structure, vals)
+                }
+                refresh_sql = build_current_refresh_sql(mut t)
+            }
+            match sql_opt {
+                .Some(sql) => {
+                    let lbl = if is_edit { "Updating row" } else { "Inserting row" }
+                    dispatch_job(
+                        mut s,
+                        lbl,
+                        tid,
+                        .SaveRow { uri, is_edit, sql, refresh_sql },
+                        req_sink,
+                        mut cmds,
+                    )
+                }
+                .None => {
+                    s.row_modal.error_msg = if is_edit { "No changes detected or table lacks primary key." } else { "No values to insert." }
+                }
+            }
+        }
+        .CancelRowModal => { s.row_modal.open = false }
+
+        // --- Batch Edit Modal ---
+        .OpenBatchEditModal => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.selected_rows.len() > 0u64 && t.structure.len() > 0u64 {
+                let default_col: u64 = 0u64
+                for i in 0u64..t.structure.len() {
+                    if t.structure.get_view(i) is .Some(c) && !c.is_primary_key {
+                        default_col = i
+                        break
+                    }
+                }
+                s.batch_edit_modal = BatchEditModalState {
+                    open: true
+                    col_idx: default_col
+                    value_field: ui.TextField {}
+                    error_msg: ""
+                }
+            }
+        }
+        .BatchEditPickCol(ci) => { s.batch_edit_modal.col_idx = ci }
+        .BatchEditValueChange(change) => { let _ = s.batch_edit_modal.value_field.apply_change(change) }
+        .SaveBatchEdit => {
+            if s.is_loading { return }
+            let col_name_opt: Option<str> = .None
+            let uri = ""
+            let schema = ""
+            let table = ""
+            let cols: Vec<ColumnInfo> = []
+            let rows: Vec<Vec<Option<str>>> = []
+            let result_cols: Vec<str> = []
+            let refresh_sql = ""
+            let tid = active_tab_id(s)
+            let idx = s.active_tab
+            let col_idx = s.batch_edit_modal.col_idx
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                if t.structure.get_view(col_idx) is .Some(c) {
+                    col_name_opt = .Some(c.name.clone())
+                }
+                uri = active_tab_uri(t)
+                schema = tbl.schema.clone()
+                table = tbl.name.clone()
+                cols = t.structure.clone()
+                rows = collect_selected_rows(t, t.selected_rows)
+                result_cols = t.table_data.columns.clone()
+                refresh_sql = build_current_refresh_sql(mut t)
+            }
+            if col_name_opt is .Some(column) && rows.len() > 0u64 && uri.len() > 0u64 {
+                let cnt = rows.len()
+                let new_val = s.batch_edit_modal.value_field.value.clone()
+                dispatch_job(
+                    mut s,
+                    "Updating $cnt row(s)",
+                    tid,
+                    .BatchUpdateRows { uri, schema, table, cols, rows, result_cols, column, new_value: new_val, refresh_sql },
+                    req_sink,
+                    mut cmds,
+                )
+            }
+        }
+        .CancelBatchEdit => { s.batch_edit_modal.open = false }
+
+        // --- Confirm Modal ---
+        .OpenConfirmDropTable => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
+                s.confirm_modal = ConfirmModalState { open: true, kind: .DropTable, target_name: "${tbl.schema}.${tbl.name}" }
+            }
+        }
+        .OpenConfirmTruncateTable => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
+                s.confirm_modal = ConfirmModalState { open: true, kind: .TruncateTable, target_name: "${tbl.schema}.${tbl.name}" }
+            }
+        }
+        .OpenConfirmDeleteRow(ri) => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
+                s.confirm_modal = ConfirmModalState { open: true, kind: .DeleteRow, target_name: "${tbl.schema}.${tbl.name}", row_index: ri }
+            }
+        }
+        .OpenConfirmBatchDelete => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) && t.selected_rows.len() > 0u64 {
+                s.confirm_modal = ConfirmModalState {
+                    open: true
+                    kind: .BatchDeleteRows
+                    target_name: "${t.selected_rows.len()} row(s) in ${tbl.schema}.${tbl.name}"
+                }
+            }
+        }
+        .ExecuteConfirmModal => {
+            if s.is_loading { return }
+            let kind = s.confirm_modal.kind
+            let ri = s.confirm_modal.row_index
+            s.confirm_modal.open = false
+            let tid = active_tab_id(s)
+            let idx = s.active_tab
+            match kind {
+                .DropTable => {
+                    let uri = ""
+                    let schema = ""
+                    let table_name = ""
+                    if s.tabs.get_view(idx) is .Some(t) && t.active_table is .Some(tbl) {
+                        uri = active_tab_uri(t)
+                        schema = tbl.schema.clone()
+                        table_name = tbl.name.clone()
+                    }
+                    if uri.len() > 0u64 && table_name.len() > 0u64 {
+                        dispatch_job(mut s, "Dropping table $table_name", tid, .DropTable { uri, schema, table_name }, req_sink, mut cmds)
+                    }
+                }
+                .TruncateTable => {
+                    let uri = ""
+                    let schema = ""
+                    let table_name = ""
+                    let refresh_sql = ""
+                    update_tab_at(mut s, idx) { mut t =>
+                        if t.active_table is .Some(tbl) {
+                            uri = active_tab_uri(t)
+                            schema = tbl.schema.clone()
+                            table_name = tbl.name.clone()
+                            refresh_sql = build_current_refresh_sql(mut t)
+                        }
+                    }
+                    if uri.len() > 0u64 && table_name.len() > 0u64 {
+                        dispatch_job(mut s, "Truncating table $table_name", tid, .TruncateTable { uri, schema, table_name, refresh_sql }, req_sink, mut cmds)
+                    }
+                }
+                .DeleteRow => {
+                    let uri = ""
+                    let sql_opt: Option<str> = .None
+                    let refresh_sql = ""
+                    update_tab_at(mut s, idx) { mut t =>
+                        if t.active_table is .Some(tbl) {
+                            uri = active_tab_uri(t)
+                            if t.table_data.rows.get_view(ri) is .Some(row) {
+                                sql_opt = build_delete_sql(tbl.schema, tbl.name, t.structure, row.clone(), t.table_data.columns)
+                            }
+                            refresh_sql = build_current_refresh_sql(mut t)
+                        }
+                    }
+                    match sql_opt {
+                        .Some(sql) => dispatch_job(mut s, "Deleting row", tid, .DeleteRow { uri, sql, refresh_sql }, req_sink, mut cmds)
+                        .None => {
+                            update_tab_at(mut s, idx) { mut t =>
+                                t.status_msg = "Cannot delete row: no primary key found."
+                                t.status_is_err = true
+                            }
+                        }
+                    }
+                }
+                .BatchDeleteRows => {
+                    let uri = ""
+                    let schema = ""
+                    let table = ""
+                    let cols: Vec<ColumnInfo> = []
+                    let rows: Vec<Vec<Option<str>>> = []
+                    let result_cols: Vec<str> = []
+                    let refresh_sql = ""
+                    update_tab_at(mut s, idx) { mut t =>
+                        if t.active_table is .Some(tbl) {
+                            uri = active_tab_uri(t)
+                            schema = tbl.schema.clone()
+                            table = tbl.name.clone()
+                            cols = t.structure.clone()
+                            rows = collect_selected_rows(t, t.selected_rows)
+                            result_cols = t.table_data.columns.clone()
+                            refresh_sql = build_current_refresh_sql(mut t)
+                        }
+                    }
+                    if rows.len() > 0u64 && uri.len() > 0u64 {
+                        let cnt = rows.len()
+                        dispatch_job(
+                            mut s,
+                            "Deleting $cnt row(s)",
+                            tid,
+                            .BatchDeleteRows { uri, schema, table, cols, rows, result_cols, refresh_sql },
+                            req_sink,
+                            mut cmds,
+                        )
+                    }
+                }
+            }
+        }
+        .CancelConfirmModal => { s.confirm_modal.open = false }
+
+        // --- Transfer Modal ---
+        .OpenTransferModal => {
+            s.context_menu.open = false
+            let sf = ui.TextField {}
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                sf.set(active_tab_uri(t))
+                let scf = ui.TextField {}
+                scf.set(t.active_schema)
+                let tf = ui.TextField {}
+                if t.active_table is .Some(tbl) { tf.set(tbl.name) }
+                s.transfer_modal = TransferModalState {
+                    open: true
+                    source_field: sf
+                    target_field: ui.TextField {}
+                    schema_field: scf
+                    tables_field: tf
+                }
+            } else {
+                s.transfer_modal.open = true
+            }
+        }
+        .CloseTransferModal => { s.transfer_modal.open = false }
+        .TransferSourceChange(change) => { let _ = s.transfer_modal.source_field.apply_change(change) }
+        .TransferTargetChange(change) => { let _ = s.transfer_modal.target_field.apply_change(change) }
+        .TransferSchemaChange(change) => { let _ = s.transfer_modal.schema_field.apply_change(change) }
+        .TransferTablesChange(change) => { let _ = s.transfer_modal.tables_field.apply_change(change) }
+        .TransferSetMode(mode) => { s.transfer_modal.mode = mode }
+        .TransferToggleFk => { s.transfer_modal.disable_fk = !s.transfer_modal.disable_fk }
+        .TransferPickSourceSaved(i) => {
+            if s.saved_connections.get_view(i) is .Some(c) { s.transfer_modal.source_field.set(c.connection_string) }
+        }
+        .TransferPickTargetSaved(i) => {
+            if s.saved_connections.get_view(i) is .Some(c) { s.transfer_modal.target_field.set(c.connection_string) }
+        }
+        .ExecuteTransfer => {
+            if s.is_loading { return }
+            let raw_tbls = s.transfer_modal.tables_field.value.split(",")
+            let names: Vec<str> = []
+            for p in raw_tbls {
+                let tr = p.trim()
+                if tr.len() > 0u64 { names.push(tr) }
+            }
+            if names.len() == 0u64 {
+                s.transfer_modal.status_msg = "Specify at least one table name."
+                s.transfer_modal.is_err = true
+                return
+            }
+            dispatch_job(
+                mut s,
+                "Transferring tables",
+                active_tab_id(s),
+                .RunTransfer {
+                    source_uri: s.transfer_modal.source_field.value.trim()
+                    target_uri: s.transfer_modal.target_field.value.trim()
+                    schema: s.transfer_modal.schema_field.value.trim()
+                    table_names: move names
+                    mode: s.transfer_modal.mode
+                    disable_fk: s.transfer_modal.disable_fk
+                },
+                req_sink,
+                mut cmds,
+            )
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WinIcon } {
+        let args = std.os.args()
+        for i in 0u64..args.len() {
+            let a = args.get_cloned(i) ?? ""
+            if a == "--version" || a == "-V" {
+                let wrote = try { std.sys.Stdio.write_out("SQLCompass v1.0.0 (Blood native)\n")?; true } catch { e => { std.sys.Stdio.eprintln("write failed: $e"); false } }
+                return if wrote { 0u8 } else { 1u8 }
+            }
+            if a == "--test-pg" {
+                let .Some(uri) = args.get_cloned(i + 1u64) else {
+                    std.sys.Stdio.eprintln("usage: SQLCompass-blood.exe --test-pg <postgresql-uri>")
+                    return 2u8
+                }
+                let boot = connect_and_bootstrap(uri)
+                if !boot.meta.ok {
+                    std.sys.Stdio.eprintln("FAIL: ${boot.meta.error}")
+                    return 1u8
+                }
+                let msg = "OK: db=${boot.meta.database} latency=${boot.meta.latency_ms}ms schemas=${boot.meta.schemas.len()} dbs=${boot.meta.databases.len()} tables(${boot.first_schema})=${boot.tables.len()}\nversion=${boot.meta.version}\n"
+                let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { e => { std.sys.Stdio.eprintln("write failed: $e"); false } }
+                return 0u8
+            }
+        }
+
+        WinIcon.install()
+
+        let req_ch = std.sync.Channel.unbounded<WorkerReq>()
+        defer req_ch.release()
+        let req_sink = req_ch.sink()
+        defer req_sink.release()
+        let resp_ch = std.sync.Channel.unbounded<WorkerResp>()
+        defer resp_ch.release()
+        let resp_sink = resp_ch.sink()
+        defer resp_sink.release()
+
+        let exit_code: u8 = scope {
+            let worker = fork { db_worker_loop(req_ch, resp_sink) }
+            defer {
+                req_ch.close()
+                let _ = worker.join()
+            }
+            let saved = load_connections()
+            let state = AppState.new(move saved)
+            ui.app.run(
+                "SQLCompass — Native Blood",
+                1360.0,
+                860.0,
+                move state,
+                |st, mut v| draw(st, mut v),
+                |mut st, move msg, mut cmds| handle_msg(mut st, move msg, mut cmds, req_sink, resp_ch),
+            )
+        }
+        exit_code
+    }
+}

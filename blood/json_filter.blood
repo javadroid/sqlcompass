@@ -1,0 +1,183 @@
+/// MongoDB-style JSON WHERE filter compiler for PostgreSQL.
+///
+/// Examples:
+///   `{}`                                        -> `` (no filter)
+///   `{"status": "active", "age": {"$gte": 18}}` -> `"status" = 'active' AND "age" >= 18`
+///   `{"deleted_at": null}`                      -> `"deleted_at" IS NULL`
+///   `{"$or": [{"id": 1}, {"id": {"$in": [2, 3]}}]}`
+///                                              -> `(("id" = 1) OR ("id" IN (2, 3)))`
+namespace sqlcompass
+
+@derive(Eq, Show)
+pub struct JsonFilterError {
+    pub message: str
+}
+
+/// Compiles a MongoDB-style JSON filter object into a PostgreSQL WHERE predicate (without `WHERE`).
+/// Empty input or `{}` returns `""`.
+pub fn compile_json_where(input: str) -> str fails { JsonFilterError } {
+    let trimmed = input.trim()
+    if trimmed.len() == 0u64 { return "" }
+    let val = try { std.json.Value.parse(trimmed)? } catch {
+        e => fail JsonFilterError { message: "Invalid JSON: $e" }
+    }
+    compile_object(val)?
+}
+
+priv fn compile_object(val: std.json.Value) -> str fails { JsonFilterError } {
+    match val {
+        .Object { keys, values } => {
+            if keys.len() == 0u64 { return "" }
+            let parts: Vec<str> = []
+            for i in 0u64..keys.len() {
+                let k = keys[i].clone()
+                let v = values[i].clone()
+                let clause = compile_entry(k, v)?
+                if clause.len() > 0u64 {
+                    parts.push(move clause)
+                }
+            }
+            if parts.len() == 0u64 { "" }
+            else { std.text.join(parts, " AND ") }
+        }
+        _ => fail JsonFilterError { message: "JSON filter must be an object, e.g. {\"id\": 1}" }
+    }
+}
+
+priv fn compile_entry(key: str, val: std.json.Value) -> str fails { JsonFilterError } {
+    if key == "$$and" {
+        return compile_logic_list(val, " AND ", "$$and")?
+    }
+    if key == "$$or" {
+        return compile_logic_list(val, " OR ", "$$or")?
+    }
+    if key == "$$not" {
+        let inner = compile_object(val)?
+        if inner.len() == 0u64 { return "" }
+        return "(NOT ($inner))"
+    }
+    if key.starts_with("$$") {
+        fail JsonFilterError { message: "Unsupported top-level operator: $key" }
+    }
+    let col = quote_ident(key)
+    match val {
+        .Null => "$col IS NULL"
+        .Bool { value } => if value { "$col = TRUE" } else { "$col = FALSE" }
+        .Number { value } => "$col = ${value.text}"
+        .Str { value } => "$col = ${quote_literal(value)}"
+        .List { .. } => fail JsonFilterError { message: "Field '$key' cannot match a raw array; use {\"$$in\": [...]}" }
+        .Object { keys, values } => compile_field_ops(col, key, keys, values)?
+    }
+}
+
+priv fn compile_logic_list(val: std.json.Value, sep: str, op_name: str) -> str fails { JsonFilterError } {
+    match val {
+        .List { items } => {
+            if items.len() == 0u64 {
+                fail JsonFilterError { message: "$op_name requires a non-empty array of filter objects" }
+            }
+            let clauses: Vec<str> = []
+            for i in 0u64..items.len() {
+                let item = items[i].clone()
+                let sub = compile_object(item)?
+                if sub.len() > 0u64 {
+                    clauses.push("($sub)")
+                }
+            }
+            if clauses.len() == 0u64 { "" }
+            else { "(${std.text.join(clauses, sep)})" }
+        }
+        _ => fail JsonFilterError { message: "$op_name must be an array of objects" }
+    }
+}
+
+priv fn scalar_to_sql(val: std.json.Value, op_name: str) -> str fails { JsonFilterError } {
+    match val {
+        .Null => "NULL"
+        .Bool { value } => if value { "TRUE" } else { "FALSE" }
+        .Number { value } => value.text.clone()
+        .Str { value } => quote_literal(value)
+        _ => fail JsonFilterError { message: "Operator $op_name expects a scalar value" }
+    }
+}
+
+priv fn compile_in_list(col: str, val: std.json.Value, negate: bool, op_name: str) -> str fails { JsonFilterError } {
+    match val {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return if negate { "TRUE" } else { "FALSE" }
+            }
+            let elems: Vec<str> = []
+            for i in 0u64..items.len() {
+                let item = items[i].clone()
+                elems.push(scalar_to_sql(item, op_name)?)
+            }
+            let kw = if negate { "NOT IN" } else { "IN" }
+            "$col $kw (${std.text.join(elems, ", ")})"
+        }
+        _ => fail JsonFilterError { message: "Operator $op_name expects an array" }
+    }
+}
+
+priv fn compile_field_ops(col: str, raw_key: str, keys: buf<str>, values: buf<std.json.Value>) -> str fails { JsonFilterError } {
+    if keys.len() == 0u64 {
+        fail JsonFilterError { message: "Empty operator object for field '$raw_key'" }
+    }
+    let parts: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let op = keys[i].clone()
+        let v = values[i].clone()
+        let clause = if op == "$$eq" {
+            match v {
+                .Null => "$col IS NULL"
+                _ => "$col = ${scalar_to_sql(v, "$$eq")?}"
+            }
+        } else if op == "$$ne" {
+            match v {
+                .Null => "$col IS NOT NULL"
+                _ => "$col <> ${scalar_to_sql(v, "$$ne")?}"
+            }
+        } else if op == "$$gt" {
+            "$col > ${scalar_to_sql(v, "$$gt")?}"
+        } else if op == "$$gte" {
+            "$col >= ${scalar_to_sql(v, "$$gte")?}"
+        } else if op == "$$lt" {
+            "$col < ${scalar_to_sql(v, "$$lt")?}"
+        } else if op == "$$lte" {
+            "$col <= ${scalar_to_sql(v, "$$lte")?}"
+        } else if op == "$$like" {
+            match v {
+                .Str { value } => "$col LIKE ${quote_literal(value)}"
+                _ => fail JsonFilterError { message: "Operator $$like expects a string" }
+            }
+        } else if op == "$$ilike" {
+            match v {
+                .Str { value } => "$col ILIKE ${quote_literal(value)}"
+                _ => fail JsonFilterError { message: "Operator $$ilike expects a string" }
+            }
+        } else if op == "$$regex" {
+            match v {
+                .Str { value } => "$col ~ ${quote_literal(value)}"
+                _ => fail JsonFilterError { message: "Operator $$regex expects a string" }
+            }
+        } else if op == "$$in" {
+            compile_in_list(col, v, false, "$$in")?
+        } else if op == "$$nin" {
+            compile_in_list(col, v, true, "$$nin")?
+        } else if op == "$$is_null" {
+            match v {
+                .Bool { value } => if value { "$col IS NULL" } else { "$col IS NOT NULL" }
+                _ => fail JsonFilterError { message: "Operator $$is_null expects a boolean" }
+            }
+        } else if op == "$$exists" {
+            match v {
+                .Bool { value } => if value { "$col IS NOT NULL" } else { "$col IS NULL" }
+                _ => fail JsonFilterError { message: "Operator $$exists expects a boolean" }
+            }
+        } else {
+            fail JsonFilterError { message: "Unsupported operator: $op" }
+        }
+        parts.push(move clause)
+    }
+    std.text.join(parts, " AND ")
+}

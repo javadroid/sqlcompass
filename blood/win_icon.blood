@@ -1,0 +1,9 @@
+/// Win32 taskbar/titlebar icon installer and right-click forwarder for SQLCompass native window.
+namespace sqlcompass
+
+pub extern service WinIcon {
+    fn install() -> () = "sqlcompass_install_win_icon"
+    fn take_right_click() -> i32 = "sqlcompass_take_right_click"
+    fn right_click_x() -> f32 = "sqlcompass_right_click_x"
+    fn right_click_y() -> f32 = "sqlcompass_right_click_y"
+}

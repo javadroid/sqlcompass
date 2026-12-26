@@ -1,0 +1,322 @@
+/// Title bar, multi-database tab bar, and bottom status bar for native SQLCompass.
+namespace sqlcompass
+
+pub fn draw_title_bar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(bg_root())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(14.0, ui.FACE_BOLD)
+    })
+    let ver_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        color: .Some(accent_green())
+        font: ui.Font.sized(10.0, ui.FACE_MONO)
+    })
+
+    v.row("titlebar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        // Brand / Logo
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            draw_compass_logo(mut v, "logo", 24.0)
+            v.text("name", "SQLCompass", brand_st)
+            v.text("ver", "v1.0 • Blood", ver_st)
+        }
+
+        v.space()
+
+        // Center: Active tab connected host indicator
+        if s.tabs.get_view(s.active_tab) is .Some(tab) && tab.is_connected {
+            if tab.active_conn is .Some(conn) {
+                let tag_col = color_from_hex(conn.color)
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(bg_card())
+                    border_w: 1.0
+                    border: .Some(border_main())
+                    radius: 14.0
+                    corners: .Capsule
+                    pad: ui.Insets.xy(12.0, 4.0)
+                })
+                let dot_st = v.style(ui.Style {
+                    radius: 4.0
+                    corners: .Circle
+                    bg: .Some(tag_col)
+                })
+                let tag_st = v.style(ui.Style {
+                    bg: .Some(tag_col.with_alpha(0.18))
+                    border_w: 1.0
+                    border: .Some(tag_col.with_alpha(0.55))
+                    radius: 4.0
+                    pad: ui.Insets.xy(5.0, 1.0)
+                    color: .Some(tag_col)
+                    font: ui.Font.sized(9.0, ui.FACE_BOLD)
+                })
+                let cname_st = v.style(ui.Style {
+                    color: .Some(text_white())
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                })
+                let meta_st = v.style(ui.Style {
+                    color: .Some(text_muted())
+                    font: ui.Font.sized(10.0, ui.FACE_MONO)
+                })
+                let lat_st = v.style(ui.Style {
+                    color: .Some(accent_green())
+                    font: ui.Font.sized(10.0, ui.FACE_MONO)
+                })
+                v.row("host_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: pill_st }) { mut v =>
+                    v.rect("dot", ui.Box.fixed(8.0, 8.0).with_style(dot_st))
+                    if conn.tag.len() > 0u64 {
+                        v.text("tag", std.text.upper(conn.tag), tag_st)
+                    }
+                    v.text("cname", conn.name, cname_st)
+                    v.text("dbtype", "(${conn.db_type})", meta_st)
+                    v.text("latency", "${tab.latency_ms}ms", lat_st)
+                }
+            }
+        }
+
+        v.space()
+
+        // Right actions
+        v.row("title_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if s.tabs.get_view(s.active_tab) is .Some(tab) && tab.is_connected {
+                let dump_st = make_dark_green_btn_style(mut v)
+                let disc_st = make_secondary_btn_style(mut v)
+                v.button_styled("dump_btn", "Dump & Sync", dump_st, .OpenTransferModal)
+                v.button_styled("disconnect_btn", "Disconnect", disc_st, .DisconnectActive)
+            }
+        }
+    }
+}
+
+pub fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(bg_tabbar())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let count_st = v.style(ui.Style {
+        color: .Some(text_dim())
+        font: ui.Font.sized(10.0, ui.FACE_MONO)
+    })
+    let new_btn_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        hover_bg: .Some(bg_hover())
+        pressed_bg: .Some(bg_pressed())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 6.0
+        color: .Some(accent_green())
+        font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center)
+    })
+    let dup_btn_st = v.style(ui.Style {
+        bg: .Some(bg_input())
+        hover_bg: .Some(bg_hover())
+        pressed_bg: .Some(bg_pressed())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        color: .Some(text_muted())
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+    })
+
+    // Global tab keyboard shortcuts
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTab)
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseTab(s.active_tab))
+    v.key(.Tab, ui.Mods { cmd: true }, .CycleTabNext)
+    v.key(.Tab, ui.Mods { cmd: true, shift: true }, .CycleTabPrev)
+    v.key(.F { n: 12u8 }, ui.Mods {}, .NativeRightClick)
+    v.key(.Escape, ui.Mods {}, .CloseContextMenu)
+
+    v.row("tabbar", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .End, gap: 4.0, style: bar_st }) { mut v =>
+        v.row("tabs_row", ui.Box { w: .Fill, h: .Fill, align: .End, gap: 4.0 }) { mut v =>
+            for i in 0u64..s.tabs.len() {
+                let .Some(tab) = s.tabs.get_view(i) else { continue }
+                let is_active = i == s.active_tab
+                let tag_col = match tab.active_conn {
+                    .Some(c) => color_from_hex(c.color)
+                    .None => accent_green()
+                }
+                let tab_bg = if is_active { bg_card() } else { bg_root() }
+                let tab_border = if is_active { border_main() } else { border_subtle() }
+                let title_col = if is_active { text_white() } else { text_muted() }
+                let tab_st = v.style(ui.Style {
+                    bg: .Some(tab_bg)
+                    hover_bg: .Some(bg_hover())
+                    border_w: 1.0
+                    border: .Some(tab_border)
+                    radii: .Some(ui.CornerRadii { tl: 6.0, tr: 6.0, br: 0.0, bl: 0.0 })
+                    clip_children: true
+                })
+                let accent_bar_st = v.style(ui.Style {
+                    bg: .Some(if is_active { tag_col } else { ui.Color.clear() })
+                })
+                let dot_st = v.style(ui.Style {
+                    radius: 4.0
+                    corners: .Circle
+                    bg: .Some(if tab.is_connected { tag_col } else { accent_green().with_alpha(0.55) })
+                })
+                let label_st = v.style(ui.Style {
+                    color: .Some(title_col)
+                    font: ui.Font.sized(11.0, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_MONO })
+                })
+                let close_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(border_main())
+                    radius: 4.0
+                    pad: ui.Insets.xy(5.0, 1.0)
+                    color: .Some(text_muted())
+                    font: ui.Font.sized(11.0, ui.FACE_BOLD)
+                })
+                let tag_pill_st = v.style(ui.Style {
+                    bg: .Some(tag_col.with_alpha(0.18))
+                    border_w: 1.0
+                    border: .Some(tag_col.with_alpha(0.5))
+                    radius: 3.0
+                    pad: ui.Insets.xy(4.0, 1.0)
+                    color: .Some(tag_col)
+                    font: ui.Font.sized(9.0, ui.FACE_BOLD)
+                })
+
+                let disp_title = truncate_text(tab.display_title(), 26u64)
+
+                v.col_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, min_w: 132.0, max_w: 230.0, style: tab_st }) { mut v =>
+                    let cur_hover = s.hover_target
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Move => {
+                                let tgt = HoverTarget.Tab(i)
+                                if cur_hover != tgt { ui.Reply.Send(Msg.SetHover(tgt)) } else { ui.Reply.Pass }
+                            }
+                            .Down { button: .Right, .. } => ui.Reply.Send(Msg.OpenContextMenu { target: .Tab(i), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                            _ => ui.Reply.Pass
+                        }
+                    }
+                    v.rect("top_accent", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: accent_bar_st })
+                    v.row("tab_inner", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        v.rect("dot", ui.Box.fixed(7.0, 7.0).with_style(dot_st))
+                        v.button_styled("pick_tab", disp_title, label_st, .SelectTab(i))
+                        if tab.is_connected {
+                            if tab.active_conn is .Some(c) && c.tag.len() > 0u64 {
+                                v.text("env", tag_short_label(c.tag), tag_pill_st)
+                            }
+                        }
+                        v.space()
+                        v.button_styled("close_tab", "x", close_st, .CloseTab(i))
+                    }
+                }
+            }
+
+            // Plus button: add new tab
+            v.button_box("new_tab_btn", "+", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, new_btn_st, .NewTab)
+        }
+
+        // Right metadata & tab tools
+        v.row("tab_meta", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.button_styled("dup_tab_btn", "Duplicate", dup_btn_st, .DuplicateActiveTab)
+            v.button_styled("ren_tab_btn", "Rename", dup_btn_st, .OpenRenameTab(s.active_tab))
+            let word = if s.tabs.len() == 1u64 { "tab" } else { "tabs" }
+            v.text("tab_count", "${s.tabs.len()} $word", count_st)
+        }
+    }
+}
+
+pub fn draw_loading_banner(s: AppState, mut v: ui.View<Msg>) {
+    if !s.is_loading { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(accent_blue().with_alpha(0.18))
+        border_w: 1.0
+        border: .Some(accent_blue().with_alpha(0.65))
+    })
+    let stripe_st = v.style(ui.Style { bg: .Some(accent_green()) })
+    let txt_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(accent_green())
+        font: ui.Font.sized(10.0, ui.FACE_MONO)
+    })
+    let phase = (s.loading_tick / 3u64) % 4u64
+    let dots = if phase == 0u64 { "● ○ ○" }
+        else if phase == 1u64 { "○ ● ○" }
+        else if phase == 2u64 { "○ ○ ●" }
+        else { "○ ● ○" }
+    v.row("loading_banner", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 0.0, style: bar_st }) { mut v =>
+        v.rect("lb_stripe", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: stripe_st })
+        v.row("lb_inner", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.text("lb_dot", dots, sub_st)
+            v.text("lb_msg", "Loading: ${s.loading_label} — UI stays responsive", txt_st)
+            v.space()
+            v.text("lb_busy", "WORKING", sub_st)
+        }
+    }
+}
+
+pub fn draw_status_bar(tab: TabSession, is_loading: bool, loading_label: str, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(bg_input())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(text_muted())
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let green_st = v.style(ui.Style {
+        color: .Some(accent_green())
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let dot_col = match tab.active_conn {
+        .Some(c) => color_from_hex(c.color)
+        .None => accent_green()
+    }
+    let dot_st = v.style(ui.Style {
+        radius: 3.0
+        corners: .Circle
+        bg: .Some(dot_col)
+    })
+
+    v.row("statusbar", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 14.0, style: bar_st }) { mut v =>
+        v.row("sb_conn", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.rect("dot", ui.Box.fixed(6.0, 6.0).with_style(dot_st))
+            v.text("lbl", "Connected:", muted_st)
+            v.text("db", tab.active_database, val_st)
+        }
+        v.row("sb_schema", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.text("lbl", "Schema:", muted_st)
+            v.text("sch", tab.active_schema, val_st)
+        }
+        if tab.active_table is .Some(tbl) {
+            v.row("sb_tbl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("lbl", "Table:", muted_st)
+                v.text("tname", tbl.name, green_st)
+            }
+        }
+        v.space()
+        if is_loading {
+            v.text("sb_loading", "Loading: $loading_label...", green_st)
+        }
+        if tab.selected_rows.len() > 0u64 {
+            v.text("sb_sel", "${tab.selected_rows.len()} selected", green_st)
+        }
+        if tab.table_data.row_count > 0u64 || tab.table_data.execution_time_ms > 0u64 {
+            v.text("sb_rows", "Returned: ${tab.table_data.row_count} rows (${tab.table_data.execution_time_ms}ms)", val_st)
+        }
+        v.text("sb_ver", "SQLCompass v1.0 • Blood Native", muted_st)
+    }
+}

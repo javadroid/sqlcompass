@@ -1,0 +1,1250 @@
+/// Pure SQL builders, JSON formatting, and live PostgreSQL operations over `pkg/pg`.
+///
+/// `pg.Conn` is linear, so each operation connects briefly, registers `defer conn.close()`,
+/// runs its queries, and returns plain owned structs suitable for multi-tab UI state.
+namespace sqlcompass
+
+// ---------------------------------------------------------------------------
+// Error & escaping helpers
+// ---------------------------------------------------------------------------
+
+pub fn pg_error_message(e: pg.Error) -> str {
+    match e {
+        .Config(m) => "Config error: $m"
+        .Io(m) => "I/O error: $m"
+        .Protocol(m) => "Protocol error: $m"
+        .Auth(m) => "Auth error: $m"
+        .Tls(m) => "TLS error: $m"
+        .Server(srv) => {
+            if srv.code.len() > 0u64 { "${srv.message} (SQLSTATE ${srv.code})" }
+            else { srv.message.clone() }
+        }
+        .Codec(m) => "Codec error: $m"
+        .Closed => "Connection closed"
+        .Unsupported(m) => "Unsupported: $m"
+    }
+}
+
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+pub fn quote_literal(val: str) -> str {
+    let escaped = val.replace("'", "''")
+    "'$escaped'"
+}
+
+pub fn parse_pg_array_text(raw: str) -> Vec<str> {
+    let s = raw.trim()
+    if s.len() < 2u64 || !s.starts_with("{") || !s.ends_with("}") {
+        if s.len() == 0u64 { return [] }
+        return [s.clone()]
+    }
+    let inner = s[1u64..s.len() - 1u64].trim()
+    if inner.len() == 0u64 { return [] }
+    let out: Vec<str> = []
+    let parts = inner.split(",")
+    for p in parts {
+        let item = p.trim()
+        if item.starts_with("\"") && item.ends_with("\"") && item.len() >= 2u64 {
+            let unq = item[1u64..item.len() - 1u64].clone()
+            out.push(unq.replace("\\\"", "\""))
+        } else if item != "NULL" {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn json_escape_string(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out.replace("\t", "\\t")
+}
+
+// ---------------------------------------------------------------------------
+// Pure SQL builders (unit-tested without network)
+// ---------------------------------------------------------------------------
+
+/// Strips query parameters unsupported by Blood's `pkg/pg` (e.g. Neon's `channel_binding`,
+/// Prisma/Supabase `pgbouncer`/`schema`/`connection_limit`) and maps `sslmode=verify-ca`
+/// to `sslmode=verify-full` while leaving the saved/displayed URI untouched.
+pub fn sanitize_pg_uri(uri: str) -> str {
+    let trimmed = uri.trim()
+    let q_idx = try { trimmed.find("?")? } catch { std.NotFound { .. } => return trimmed }
+    let base = trimmed[0u64..q_idx].clone()
+    let query = trimmed[(q_idx + 1u64)..].clone()
+    let kept: Vec<str> = []
+    let parts = query.split("&")
+    for part in parts {
+        let p = part.trim()
+        if p.len() == 0u64 { continue }
+        let eq_opt: Option<u64> = try { .Some(p.find("=")?) } catch { std.NotFound { .. } => .None }
+        let (key_raw, val_raw) = match eq_opt {
+            .Some(eq) => (p[0u64..eq].clone(), p[(eq + 1u64)..].clone())
+            .None => (p.clone(), "")
+        }
+        let key = std.text.lower(key_raw.trim())
+        if key == "sslmode" {
+            let vlow = std.text.lower(val_raw.trim())
+            if vlow == "verify-ca" {
+                kept.push("sslmode=verify-full")
+            } else {
+                kept.push(p.clone())
+            }
+        } else if key == "application_name" || key == "options" || key == "connect_timeout" {
+            kept.push(p.clone())
+        }
+    }
+    if kept.len() == 0u64 {
+        base
+    } else {
+        let joined = std.text.join(kept, "&")
+        "${base}?$joined"
+    }
+}
+
+pub fn parse_pg_config(uri: str) -> pg.Config fails { pg.Error } {
+    pg.Config.from_url(sanitize_pg_uri(uri))?
+}
+
+pub fn is_pg_transport_error(e: pg.Error) -> bool {
+    match e {
+        .Io(_) | .Closed | .Tls(_) | .Protocol(_) => true
+        _ => false
+    }
+}
+
+pub fn build_schemas_sql() -> str {
+    "SELECT nspname AS schema_name FROM pg_catalog.pg_namespace WHERE nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast%' ORDER BY CASE WHEN nspname = 'public' THEN 0 ELSE 1 END, nspname ASC;"
+}
+
+pub fn build_structure_sql(schema: str, table: str) -> str {
+    let s_lit = quote_literal(schema)
+    let t_lit = quote_literal(table)
+    "SELECT a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, t.typname AS udt_name, CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS column_default, CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_index ix WHERE ix.indrelid = c.oid AND ix.indisprimary AND a.attnum = ANY(ix.indkey)) THEN 'true' ELSE 'false' END AS is_primary_key, CASE WHEN t.typtype = 'e' THEN (SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder) FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid) ELSE NULL END AS enum_values FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE n.nspname = $s_lit AND c.relname = $t_lit AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum;"
+}
+
+pub fn build_foreign_keys_sql(schema: str, table: str) -> str {
+    let s_lit = quote_literal(schema)
+    let t_lit = quote_literal(table)
+    "SELECT con.conname AS constraint_name, att.attname AS column_name, fc.relname AS foreign_table, fatt.attname AS foreign_column_name FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid JOIN LATERAL unnest(con.conkey, con.confkey) AS cols(attnum, fattnum) ON true JOIN pg_catalog.pg_attribute att ON att.attrelid = c.oid AND att.attnum = cols.attnum JOIN pg_catalog.pg_attribute fatt ON fatt.attrelid = fc.oid AND fatt.attnum = cols.fattnum WHERE con.contype = 'f' AND n.nspname = $s_lit AND c.relname = $t_lit ORDER BY con.conname;"
+}
+
+pub fn apply_uri_options(uri: str, ssl_mode: str, timeout_sec: str) -> str {
+    let out = uri.trim()
+    if out.len() == 0u64 { return out }
+    let has_query = out.contains("?")
+    let ssl = std.text.lower(ssl_mode.trim())
+    if ssl.len() > 0u64 && ssl != "prefer" && !std.text.lower(out).contains("sslmode=") {
+        let sep = if has_query { "&" } else { "?" }
+        out.push("${sep}sslmode=$ssl")
+        has_query = true
+    }
+    let to_str = timeout_sec.trim()
+    if to_str.len() > 0u64 && !std.text.lower(out).contains("connect_timeout=") {
+        let secs = try { std.num.parse_u64(to_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        if secs > 0u64 && secs != 10u64 {
+            let sep = if has_query { "&" } else { "?" }
+            out.push("${sep}connect_timeout=$secs")
+        }
+    }
+    out
+}
+
+pub fn clamp_limit(limit: u64) -> u64 {
+    if limit == 0u64 { 50u64 }
+    else if limit > 1000u64 { 1000u64 }
+    else { limit }
+}
+
+pub fn build_table_data_sql(schema: str, table: str, filter: QueryFilter) -> str {
+    let sch = if schema.trim().len() == 0u64 { "public" } else { schema.trim() }
+    let sel = if filter.select_clause.trim().len() == 0u64 { "*" } else { filter.select_clause.trim() }
+    let sql = "SELECT $sel FROM ${quote_ident(sch)}.${quote_ident(table)}"
+    if filter.where_clause.trim().len() > 0u64 {
+        sql.push(" WHERE ${filter.where_clause.trim()}")
+    }
+    if filter.order_by.trim().len() > 0u64 {
+        sql.push(" ORDER BY ${filter.order_by.trim()}")
+    }
+    let lim = clamp_limit(filter.limit)
+    sql.push(" LIMIT $lim OFFSET ${filter.offset};")
+    sql
+}
+
+pub fn build_insert_sql(
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    values: Vec<str>,
+) -> Option<str> {
+    let names: Vec<str> = []
+    let exprs: Vec<str> = []
+    for i in 0u64..cols.len() {
+        let .Some(c) = cols.get_view(i) else { continue }
+        let raw = values.get_cloned(i) ?? ""
+        if c.is_primary_key && raw.trim().len() == 0u64 { continue }
+        if raw.trim().len() == 0u64 && c.default_value is .Some(_) { continue }
+        names.push(quote_ident(c.name))
+        if raw.trim().len() == 0u64 || std.text.upper(raw.trim()) == "NULL" {
+            exprs.push("NULL")
+        } else {
+            let lit = quote_literal(raw)
+            let dt = std.text.lower(c.data_type)
+            if dt == "boolean" || dt == "bool" {
+                exprs.push("($lit)::boolean")
+            } else if c.enum_values.len() > 0u64 {
+                exprs.push("($lit)::${quote_ident(c.data_type)}")
+            } else {
+                exprs.push(lit)
+            }
+        }
+    }
+    if names.len() == 0u64 { return .None }
+    let col_list = std.text.join(names, ", ")
+    let val_list = std.text.join(exprs, ", ")
+    .Some("INSERT INTO ${quote_ident(schema)}.${quote_ident(table)} ($col_list) VALUES ($val_list) RETURNING *;")
+}
+
+pub fn build_update_sql(
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    old_row: Vec<Option<str>>,
+    new_values: Vec<str>,
+    result_cols: Vec<str>,
+) -> Option<str> {
+    let sets: Vec<str> = []
+    let wheres: Vec<str> = []
+    for i in 0u64..cols.len() {
+        let .Some(c) = cols.get_view(i) else { continue }
+        let raw = new_values.get_cloned(i) ?? ""
+        let old_opt = find_row_cell_by_col(c.name, result_cols, old_row)
+        if c.is_primary_key {
+            if old_opt is .Some(ov) {
+                wheres.push("${quote_ident(c.name)} = ${quote_literal(ov)}")
+            }
+        }
+        let changed = match old_opt {
+            .Some(ov) => ov != raw
+            .None => raw.trim().len() > 0u64 && std.text.upper(raw.trim()) != "NULL"
+        }
+        if changed {
+            if raw.trim().len() == 0u64 || std.text.upper(raw.trim()) == "NULL" {
+                sets.push("${quote_ident(c.name)} = NULL")
+            } else {
+                let lit = quote_literal(raw)
+                let dt = std.text.lower(c.data_type)
+                if dt == "boolean" || dt == "bool" {
+                    sets.push("${quote_ident(c.name)} = ($lit)::boolean")
+                } else if c.enum_values.len() > 0u64 {
+                    sets.push("${quote_ident(c.name)} = ($lit)::${quote_ident(c.data_type)}")
+                } else {
+                    sets.push("${quote_ident(c.name)} = $lit")
+                }
+            }
+        }
+    }
+    if wheres.len() == 0u64 || sets.len() == 0u64 { return .None }
+    let set_list = std.text.join(sets, ", ")
+    let where_list = std.text.join(wheres, " AND ")
+    .Some("UPDATE ${quote_ident(schema)}.${quote_ident(table)} SET $set_list WHERE $where_list;")
+}
+
+pub fn build_delete_sql(
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    row: Vec<Option<str>>,
+    result_cols: Vec<str>,
+) -> Option<str> {
+    let wheres: Vec<str> = []
+    for c in cols {
+        if !c.is_primary_key { continue }
+        if find_row_cell_by_col(c.name, result_cols, row) is .Some(v) {
+            wheres.push("${quote_ident(c.name)} = ${quote_literal(v)}")
+        }
+    }
+    if wheres.len() == 0u64 { return .None }
+    let where_list = std.text.join(wheres, " AND ")
+    .Some("DELETE FROM ${quote_ident(schema)}.${quote_ident(table)} WHERE $where_list;")
+}
+
+pub fn build_drop_sql(schema: str, table: str) -> str {
+    "DROP TABLE ${quote_ident(schema)}.${quote_ident(table)} CASCADE;"
+}
+
+pub fn build_truncate_sql(schema: str, table: str) -> str {
+    "TRUNCATE TABLE ${quote_ident(schema)}.${quote_ident(table)} CASCADE;"
+}
+
+pub fn find_row_cell_by_col(target: str, cols: Vec<str>, row: Vec<Option<str>>) -> Option<str> {
+    for i in 0u64..cols.len() {
+        if cols.get_view(i) is .Some(cname) && cname == target {
+            match row.get_cloned(i) {
+                .Some(opt_val) => return opt_val
+                .None => return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn format_row_json(cols: Vec<str>, row: Vec<Option<str>>) -> str {
+    let out = "{\n"
+    for i in 0u64..cols.len() {
+        let cname = cols.get_cloned(i) ?? "col_$i"
+        let cell: Option<str> = match row.get_cloned(i) {
+            .Some(v) => v
+            .None => .None
+        }
+        let val_str = match cell {
+            .Some(s) => "\"${json_escape_string(s)}\""
+            .None => "null"
+        }
+        let comma = if i + 1u64 < cols.len() { "," } else { "" }
+        out.push("  \"${json_escape_string(cname)}\": $val_str$comma\n")
+    }
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Converting pg.QueryResult -> owned QueryResult
+// ---------------------------------------------------------------------------
+
+priv fn convert_pg_result(res: pg.QueryResult, sql: str, elapsed_ms: u64) -> QueryResult {
+    let cols: Vec<str> = Vec.with_capacity<str>(res.fields.len())
+    for f in res.fields {
+        cols.push(f.name.clone())
+    }
+    let out_rows: Vec<Vec<Option<str>>> = Vec.with_capacity<Vec<Option<str>>>(res.rows.len())
+    for r in res.rows {
+        let out_row: Vec<Option<str>> = Vec.with_capacity<Option<str>>(r.len())
+        for cell in r {
+            match cell {
+                .Some(bytes) => {
+                    let text = std.text.from_utf8(bytes) ?? "<binary ${bytes.len()}B>"
+                    out_row.push(.Some(text))
+                }
+                .None => out_row.push(.None)
+            }
+        }
+        out_rows.push(move out_row)
+    }
+    let rc = out_rows.len()
+    QueryResult {
+        columns: move cols
+        rows: move out_rows
+        row_count: rc
+        rows_affected: res.rows_affected
+        execution_time_ms: elapsed_ms
+        query: sql.clone()
+        error: ""
+    }
+}
+
+priv fn cell_text_at(res: QueryResult, row_idx: u64, col_name: str) -> Option<str> {
+    let .Some(row) = res.rows.get_view(row_idx) else { return .None }
+    for ci in 0u64..res.columns.len() {
+        if res.columns.get_view(ci) is .Some(cn) && cn == col_name {
+            match row.get_cloned(ci) {
+                .Some(opt_v) => return opt_v
+                .None => return .None
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Live PostgreSQL operations
+// ---------------------------------------------------------------------------
+
+pub struct ConnectMeta {
+    pub ok: bool = false
+    pub database: str = "postgres"
+    pub version: str = ""
+    pub latency_ms: u64 = 0u64
+    pub schemas: Vec<str> = ["public"]
+    pub databases: Vec<str> = []
+    pub error: str = ""
+}
+
+pub struct TestConnResult {
+    pub ok: bool = false
+    pub latency_ms: u64 = 0u64
+    pub version: str = ""
+    pub error: str = ""
+}
+
+pub struct TransferSummary {
+    pub ok: bool = false
+    pub tables_copied: u64 = 0u64
+    pub rows_copied: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+    pub message: str = ""
+}
+
+pub struct TableBundle {
+    pub data: QueryResult = QueryResult {}
+    pub structure: Vec<ColumnInfo> = []
+    pub indexes: Vec<IndexInfo> = []
+    pub foreign_keys: Vec<ForeignKeyInfo> = []
+}
+
+pub struct ConnectBundle {
+    pub meta: ConnectMeta = ConnectMeta {}
+    pub first_schema: str = "public"
+    pub tables: Vec<TableInfo> = []
+    pub first_table: Option<TableInfo> = .None
+    pub first_bundle: TableBundle = TableBundle {}
+}
+
+pub struct SchemaBundle {
+    pub ok: bool = false
+    pub error: str = ""
+    pub tables: Vec<TableInfo> = []
+    pub first_table: Option<TableInfo> = .None
+    pub first_bundle: TableBundle = TableBundle {}
+}
+
+pub struct BatchResult {
+    pub ok: bool = false
+    pub count: u64 = 0u64
+    pub error: str = ""
+}
+
+priv fn parse_tables_result(res: QueryResult, schema: str) -> Vec<TableInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<TableInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "table_name") ?? ""
+        if name.len() == 0u64 { continue }
+        let rows_str = cell_text_at(res, i, "estimated_rows") ?? "0"
+        let rc = std.num.parse_i64(rows_str) ?? 0i64
+        if rc < 0i64 { rc = 0i64 }
+        let size = cell_text_at(res, i, "total_size") ?? "0 kB"
+        out.push(TableInfo { name, schema: schema.clone(), row_count: rc, total_size: size })
+    }
+    out
+}
+
+priv fn parse_structure_result(res: QueryResult) -> Vec<ColumnInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<ColumnInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "column_name") ?? ""
+        let dt = cell_text_at(res, i, "data_type") ?? "text"
+        let udt = cell_text_at(res, i, "udt_name") ?? ""
+        let nullable_s = std.text.upper(cell_text_at(res, i, "is_nullable") ?? "YES")
+        let pk_s = std.text.lower(cell_text_at(res, i, "is_primary_key") ?? "false")
+        let def_val = cell_text_at(res, i, "column_default")
+        let enum_raw = cell_text_at(res, i, "enum_values") ?? ""
+        let final_dt = dt.clone()
+        let is_arr = udt.starts_with("_") || final_dt.ends_with("[]")
+        let enums = parse_pg_array_text(enum_raw)
+        if enums.len() == 0u64 && (std.text.lower(final_dt) == "boolean" || std.text.lower(final_dt) == "bool") {
+            enums = ["true", "false"]
+        }
+        out.push(ColumnInfo {
+            name
+            data_type: final_dt
+            nullable: nullable_s == "YES"
+            is_primary_key: pk_s == "true" || pk_s == "t"
+            default_value: def_val
+            enum_values: move enums
+            is_array: is_arr
+        })
+    }
+    out
+}
+
+priv fn parse_indexes_result(res: QueryResult) -> Vec<IndexInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<IndexInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "index_name") ?? ""
+        let uniq = (cell_text_at(res, i, "is_unique") ?? "false") == "true"
+        let prim = (cell_text_at(res, i, "is_primary") ?? "false") == "true"
+        let cols = cell_text_at(res, i, "column_names") ?? ""
+        out.push(IndexInfo { name, columns: cols, is_unique: uniq, is_primary: prim })
+    }
+    out
+}
+
+priv fn parse_foreign_keys_result(res: QueryResult) -> Vec<ForeignKeyInfo> {
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<ForeignKeyInfo> = []
+    for i in 0u64..res.row_count {
+        out.push(ForeignKeyInfo {
+            constraint_name: cell_text_at(res, i, "constraint_name") ?? ""
+            column_name: cell_text_at(res, i, "column_name") ?? ""
+            foreign_table: cell_text_at(res, i, "foreign_table") ?? ""
+            foreign_column_name: cell_text_at(res, i, "foreign_column_name") ?? ""
+        })
+    }
+    out
+}
+
+pub fn query_sql_checked_on(mut conn: pg.Conn, sql: str) -> QueryResult
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let start = std.perf.now_ns()
+    let res = try { conn.simple_query(sql)? } catch {
+        e => {
+            if is_pg_transport_error(e) {
+                fail e
+            }
+            return QueryResult {
+                execution_time_ms: (std.perf.now_ns() - start) / 1_000_000u64
+                query: sql.clone()
+                error: pg_error_message(e)
+            }
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    if res.len() == 0u64 {
+        return QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+    match res.get_view(res.len() - 1u64) {
+        .Some(r) => convert_pg_result(r.clone(), sql, elapsed)
+        .None => QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+}
+
+priv fn query_sql_on(mut conn: pg.Conn, sql: str) -> QueryResult
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let start = std.perf.now_ns()
+    let res = try { conn.simple_query(sql)? } catch {
+        e => return QueryResult {
+            execution_time_ms: (std.perf.now_ns() - start) / 1_000_000u64
+            query: sql.clone()
+            error: pg_error_message(e)
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    if res.len() == 0u64 {
+        return QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+    match res.get_view(res.len() - 1u64) {
+        .Some(r) => convert_pg_result(r.clone(), sql, elapsed)
+        .None => QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+}
+
+pub fn query_tables_on(mut conn: pg.Conn, schema: str) -> Vec<TableInfo>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let sch = if schema.trim().len() == 0u64 { "public" } else { schema.trim() }
+    let sql = "SELECT c.relname AS table_name, n.nspname AS table_schema, c.reltuples::bigint AS estimated_rows, pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${quote_literal(sch)} AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC;"
+    parse_tables_result(query_sql_on(mut conn, sql), sch)
+}
+
+pub fn query_tables_checked_on(mut conn: pg.Conn, schema: str) -> Vec<TableInfo>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let sch = if schema.trim().len() == 0u64 { "public" } else { schema.trim() }
+    let sql = "SELECT c.relname AS table_name, n.nspname AS table_schema, c.reltuples::bigint AS estimated_rows, pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${quote_literal(sch)} AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC;"
+    let res = query_sql_checked_on(mut conn, sql)?
+    parse_tables_result(res, sch)
+}
+
+priv fn query_structure_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<ColumnInfo>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    parse_structure_result(query_sql_on(mut conn, build_structure_sql(schema, table)))
+}
+
+pub fn query_indexes_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<IndexInfo>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let sql = "SELECT i.relname AS index_name, CASE WHEN ix.indisunique THEN 'true' ELSE 'false' END AS is_unique, CASE WHEN ix.indisprimary THEN 'true' ELSE 'false' END AS is_primary, string_agg(a.attname, ', ' ORDER BY array_position(ix.indkey, a.attnum)) AS column_names FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_index ix ON ix.indrelid = t.oid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) WHERE t.relname = ${quote_literal(table)} AND n.nspname = ${quote_literal(schema)} GROUP BY i.relname, ix.indisunique, ix.indisprimary ORDER BY ix.indisprimary DESC, i.relname ASC;"
+    parse_indexes_result(query_sql_on(mut conn, sql))
+}
+
+pub fn query_indexes_checked_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<IndexInfo>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let sql = "SELECT i.relname AS index_name, CASE WHEN ix.indisunique THEN 'true' ELSE 'false' END AS is_unique, CASE WHEN ix.indisprimary THEN 'true' ELSE 'false' END AS is_primary, string_agg(a.attname, ', ' ORDER BY array_position(ix.indkey, a.attnum)) AS column_names FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_index ix ON ix.indrelid = t.oid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) WHERE t.relname = ${quote_literal(table)} AND n.nspname = ${quote_literal(schema)} GROUP BY i.relname, ix.indisunique, ix.indisprimary ORDER BY ix.indisprimary DESC, i.relname ASC;"
+    let res = query_sql_checked_on(mut conn, sql)?
+    parse_indexes_result(res)
+}
+
+pub fn query_foreign_keys_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<ForeignKeyInfo>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    parse_foreign_keys_result(query_sql_on(mut conn, build_foreign_keys_sql(schema, table)))
+}
+
+pub fn query_foreign_keys_checked_on(mut conn: pg.Conn, schema: str, table: str) -> Vec<ForeignKeyInfo>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let res = query_sql_checked_on(mut conn, build_foreign_keys_sql(schema, table))?
+    parse_foreign_keys_result(res)
+}
+
+/// Fetches table data + column structure in ONE multi-statement `simple_query` round-trip.
+/// Indexes and foreign keys are left empty and lazy-loaded only when those sub-tabs open.
+pub fn query_table_fast_on(mut conn: pg.Conn, schema: str, table: str, filter: QueryFilter) -> TableBundle
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let data_sql = build_table_data_sql(schema, table, filter)
+    let struct_sql = build_structure_sql(schema, table)
+    let combined = "$data_sql $struct_sql"
+    let start = std.perf.now_ns()
+    let results = try { conn.simple_query(combined)? } catch {
+        e => {
+            if is_pg_transport_error(e) {
+                fail e
+            }
+            return TableBundle {
+                data: QueryResult {
+                    execution_time_ms: (std.perf.now_ns() - start) / 1_000_000u64
+                    query: data_sql
+                    error: pg_error_message(e)
+                }
+            }
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    let data = match results.get_view(0u64) {
+        .Some(r0) => convert_pg_result(r0.clone(), data_sql, elapsed)
+        .None => QueryResult { execution_time_ms: elapsed, query: data_sql }
+    }
+    let structure: Vec<ColumnInfo> = match results.get_view(1u64) {
+        .Some(r1) => parse_structure_result(convert_pg_result(r1.clone(), struct_sql, 0u64))
+        .None => []
+    }
+    TableBundle { data, structure, indexes: [], foreign_keys: [] }
+}
+
+priv fn query_table_bundle_on(mut conn: pg.Conn, schema: str, table: str, filter: QueryFilter) -> TableBundle
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let data_sql = build_table_data_sql(schema, table, filter)
+    let data = query_sql_on(mut conn, data_sql)
+    let structure = query_structure_on(mut conn, schema, table)
+    let indexes = query_indexes_on(mut conn, schema, table)
+    let foreign_keys = query_foreign_keys_on(mut conn, schema, table)
+    TableBundle { data, structure, indexes, foreign_keys }
+}
+
+/// Runs version + schemas + databases in 1 round-trip, then tables (1 RTT) + first table fast bundle (1 RTT).
+pub fn query_connect_bootstrap_on(mut conn: pg.Conn, db_name: str, start_ns: u64) -> ConnectBundle
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let meta_sql = "SELECT version(); ${build_schemas_sql()} SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname ASC;"
+    let results = try { conn.simple_query(meta_sql)? } catch {
+        e => {
+            if is_pg_transport_error(e) {
+                fail e
+            }
+            return ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } }
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start_ns) / 1_000_000u64
+
+    let ver = "PostgreSQL"
+    if results.get_view(0u64) is .Some(r0) {
+        let vr = convert_pg_result(r0.clone(), "SELECT version();", elapsed)
+        if cell_text_at(vr, 0u64, "version") is .Some(v) {
+            ver = v
+        }
+    }
+
+    let schemas: Vec<str> = []
+    if results.get_view(1u64) is .Some(r1) {
+        let sr = convert_pg_result(r1.clone(), "", 0u64)
+        for i in 0u64..sr.row_count {
+            if cell_text_at(sr, i, "schema_name") is .Some(sn) {
+                schemas.push(sn)
+            }
+        }
+    }
+    if schemas.len() == 0u64 { schemas.push("public") }
+
+    let dbs: Vec<str> = []
+    if results.get_view(2u64) is .Some(r2) {
+        let dr = convert_pg_result(r2.clone(), "", 0u64)
+        for i in 0u64..dr.row_count {
+            if cell_text_at(dr, i, "datname") is .Some(dn) {
+                dbs.push(dn)
+            }
+        }
+    }
+
+    let first_schema = schemas.get_cloned(0u64) ?? "public"
+    let tables = query_tables_checked_on(mut conn, first_schema)?
+    let first_table = tables.get_cloned(0u64)
+    let first_bundle = match first_table.clone() {
+        .Some(tbl) => query_table_fast_on(mut conn, tbl.schema, tbl.name, QueryFilter {})?
+        .None => TableBundle {}
+    }
+
+    ConnectBundle {
+        meta: ConnectMeta {
+            ok: true
+            database: db_name.clone()
+            version: ver
+            latency_ms: elapsed
+            schemas: move schemas
+            databases: move dbs
+        }
+        first_schema
+        tables: move tables
+        first_table
+        first_bundle
+    }
+}
+
+/// Fetches a schema's tables + first table fast bundle (2 RTTs instead of 5).
+pub fn query_schema_bundle_on(mut conn: pg.Conn, schema: str) -> SchemaBundle
+    needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error }
+{
+    let tables = query_tables_checked_on(mut conn, schema)?
+    let first_table = tables.get_cloned(0u64)
+    let first_bundle = match first_table.clone() {
+        .Some(tbl) => query_table_fast_on(mut conn, tbl.schema, tbl.name, QueryFilter {})?
+        .None => TableBundle {}
+    }
+    SchemaBundle {
+        ok: true
+        tables: move tables
+        first_table
+        first_bundle
+    }
+}
+
+/// Deletes multiple rows on an already-open connection.
+pub fn batch_delete_on(
+    mut conn: pg.Conn,
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    rows_to_delete: Vec<Vec<Option<str>>>,
+    result_cols: Vec<str>,
+) -> BatchResult
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let count: u64 = 0u64
+    for i in 0u64..rows_to_delete.len() {
+        let .Some(r) = rows_to_delete.get_view(i) else { continue }
+        let sql_opt = build_delete_sql(schema, table, cols, r.clone(), result_cols)
+        match sql_opt {
+            .Some(sql) => {
+                let res = query_sql_on(mut conn, sql)
+                if res.error.len() > 0u64 {
+                    return BatchResult { ok: false, count, error: res.error }
+                }
+                count += 1u64
+            }
+            .None => {
+                return BatchResult { ok: false, count, error: "Cannot delete row: table has no primary key." }
+            }
+        }
+    }
+    BatchResult { ok: true, count }
+}
+
+/// Updates one column across multiple selected rows on an already-open connection.
+pub fn batch_update_on(
+    mut conn: pg.Conn,
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    rows_to_update: Vec<Vec<Option<str>>>,
+    result_cols: Vec<str>,
+    col_name: str,
+    new_value: str,
+) -> BatchResult
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let target_col_opt: Option<ColumnInfo> = .None
+    for c in cols {
+        if c.name == col_name {
+            target_col_opt = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(target_col) = target_col_opt else {
+        return BatchResult { error: "Column '$col_name' not found." }
+    }
+    let val_expr = if new_value.trim().len() == 0u64 || std.text.upper(new_value.trim()) == "NULL" {
+        "NULL"
+    } else {
+        let lit = quote_literal(new_value)
+        let dt = std.text.lower(target_col.data_type)
+        if dt == "boolean" || dt == "bool" { "($lit)::boolean" }
+        else if target_col.enum_values.len() > 0u64 { "($lit)::${quote_ident(target_col.data_type)}" }
+        else { lit }
+    }
+    let count: u64 = 0u64
+    for i in 0u64..rows_to_update.len() {
+        let .Some(r) = rows_to_update.get_view(i) else { continue }
+        let wheres: Vec<str> = []
+        for c in cols {
+            if !c.is_primary_key { continue }
+            if find_row_cell_by_col(c.name, result_cols, r.clone()) is .Some(v) {
+                wheres.push("${quote_ident(c.name)} = ${quote_literal(v)}")
+            }
+        }
+        if wheres.len() == 0u64 {
+            return BatchResult { ok: false, count, error: "Cannot batch update: table has no primary key." }
+        }
+        let sql = "UPDATE ${quote_ident(schema)}.${quote_ident(table)} SET ${quote_ident(col_name)} = $val_expr WHERE ${std.text.join(wheres, " AND ")};"
+        let res = query_sql_on(mut conn, sql)
+        if res.error.len() > 0u64 {
+            return BatchResult { ok: false, count, error: res.error }
+        }
+        count += 1u64
+    }
+    BatchResult { ok: true, count }
+}
+
+/// Opens ONE connection to fetch metadata, schemas, databases, tables, and the first table fast bundle.
+pub fn connect_and_bootstrap(uri: str) -> ConnectBundle
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let start = std.perf.now_ns()
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } }
+    }
+    let db_name = cfg.database.clone()
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } }
+    }
+    defer conn.close()
+    try { query_connect_bootstrap_on(mut conn, db_name, start)? } catch {
+        e => ConnectBundle { meta: ConnectMeta { error: pg_error_message(e) } }
+    }
+}
+
+/// Opens ONE connection to fetch a table's data, structure, indexes, and foreign keys.
+pub fn fetch_table_bundle(uri: str, schema: str, table: str, filter: QueryFilter) -> TableBundle
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return TableBundle { data: QueryResult { error: pg_error_message(e) } }
+    }
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return TableBundle { data: QueryResult { error: pg_error_message(e) } }
+    }
+    defer conn.close()
+    query_table_bundle_on(mut conn, schema, table, filter)
+}
+
+/// Opens ONE connection to fetch a schema's tables and its first table bundle.
+pub fn fetch_schema_bundle(uri: str, schema: str) -> SchemaBundle
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return SchemaBundle { error: pg_error_message(e) }
+    }
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return SchemaBundle { error: pg_error_message(e) }
+    }
+    defer conn.close()
+    let tables = query_tables_on(mut conn, schema)
+    let first_table = tables.get_cloned(0u64)
+    let first_bundle = match first_table.clone() {
+        .Some(tbl) => query_table_bundle_on(mut conn, tbl.schema, tbl.name, QueryFilter {})
+        .None => TableBundle {}
+    }
+    SchemaBundle {
+        ok: true
+        tables: move tables
+        first_table
+        first_bundle
+    }
+}
+
+/// Deletes multiple rows over ONE connection.
+pub fn batch_delete_rows(
+    uri: str,
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    rows_to_delete: Vec<Vec<Option<str>>>,
+    result_cols: Vec<str>,
+) -> BatchResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    if rows_to_delete.len() == 0u64 {
+        return BatchResult { ok: true, count: 0u64 }
+    }
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return BatchResult { error: pg_error_message(e) }
+    }
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return BatchResult { error: pg_error_message(e) }
+    }
+    defer conn.close()
+    let count: u64 = 0u64
+    for i in 0u64..rows_to_delete.len() {
+        let .Some(r) = rows_to_delete.get_view(i) else { continue }
+        let sql_opt = build_delete_sql(schema, table, cols, r.clone(), result_cols)
+        match sql_opt {
+            .Some(sql) => {
+                let res = query_sql_on(mut conn, sql)
+                if res.error.len() > 0u64 {
+                    return BatchResult { ok: false, count, error: res.error }
+                }
+                count += 1u64
+            }
+            .None => {
+                return BatchResult { ok: false, count, error: "Cannot delete row: table has no primary key." }
+            }
+        }
+    }
+    BatchResult { ok: true, count }
+}
+
+/// Updates one column across multiple selected rows over ONE connection.
+pub fn batch_update_column(
+    uri: str,
+    schema: str,
+    table: str,
+    cols: Vec<ColumnInfo>,
+    rows_to_update: Vec<Vec<Option<str>>>,
+    result_cols: Vec<str>,
+    col_name: str,
+    new_value: str,
+) -> BatchResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    if rows_to_update.len() == 0u64 {
+        return BatchResult { ok: true, count: 0u64 }
+    }
+    let target_col_opt: Option<ColumnInfo> = .None
+    for c in cols {
+        if c.name == col_name {
+            target_col_opt = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(target_col) = target_col_opt else {
+        return BatchResult { error: "Column '$col_name' not found." }
+    }
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return BatchResult { error: pg_error_message(e) }
+    }
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return BatchResult { error: pg_error_message(e) }
+    }
+    defer conn.close()
+    let val_expr = if new_value.trim().len() == 0u64 || std.text.upper(new_value.trim()) == "NULL" {
+        "NULL"
+    } else {
+        let lit = quote_literal(new_value)
+        let dt = std.text.lower(target_col.data_type)
+        if dt == "boolean" || dt == "bool" { "($lit)::boolean" }
+        else if target_col.enum_values.len() > 0u64 { "($lit)::${quote_ident(target_col.data_type)}" }
+        else { lit }
+    }
+    let count: u64 = 0u64
+    for i in 0u64..rows_to_update.len() {
+        let .Some(r) = rows_to_update.get_view(i) else { continue }
+        let wheres: Vec<str> = []
+        for c in cols {
+            if !c.is_primary_key { continue }
+            if find_row_cell_by_col(c.name, result_cols, r.clone()) is .Some(v) {
+                wheres.push("${quote_ident(c.name)} = ${quote_literal(v)}")
+            }
+        }
+        if wheres.len() == 0u64 {
+            return BatchResult { ok: false, count, error: "Cannot batch update: table has no primary key." }
+        }
+        let sql = "UPDATE ${quote_ident(schema)}.${quote_ident(table)} SET ${quote_ident(col_name)} = $val_expr WHERE ${std.text.join(wheres, " AND ")};"
+        let res = query_sql_on(mut conn, sql)
+        if res.error.len() > 0u64 {
+            return BatchResult { ok: false, count, error: res.error }
+        }
+        count += 1u64
+    }
+    BatchResult { ok: true, count }
+}
+
+pub fn test_pg_connection(uri: str) -> TestConnResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let start = std.perf.now_ns()
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return TestConnResult { error: pg_error_message(e) }
+    }
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return TestConnResult {
+            latency_ms: (std.perf.now_ns() - start) / 1_000_000u64
+            error: pg_error_message(e)
+        }
+    }
+    defer conn.close()
+    let res = try { conn.simple_query("SELECT version();")? } catch {
+        e => return TestConnResult {
+            latency_ms: (std.perf.now_ns() - start) / 1_000_000u64
+            error: pg_error_message(e)
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    let ver = "PostgreSQL"
+    if res.len() > 0u64 {
+        let .Some(first) = res.get_view(0u64) else {
+            return TestConnResult { ok: true, latency_ms: elapsed, version: ver }
+        }
+        let conv = convert_pg_result(first.clone(), "SELECT version();", elapsed)
+        ver = cell_text_at(conv, 0u64, "version") ?? "PostgreSQL"
+    }
+    TestConnResult { ok: true, latency_ms: elapsed, version: ver }
+}
+
+pub fn connect_pg_meta(uri: str) -> ConnectMeta
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    let start = std.perf.now_ns()
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return ConnectMeta { error: pg_error_message(e) }
+    }
+    let db_name = cfg.database.clone()
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return ConnectMeta { error: pg_error_message(e) }
+    }
+    defer conn.close()
+
+    let ver = "PostgreSQL"
+    let vr = try { conn.simple_query("SELECT version();")? } catch {
+        e => return ConnectMeta { error: pg_error_message(e) }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    if vr.get_view(0u64) is .Some(v0) {
+        let cv = convert_pg_result(v0.clone(), "SELECT version();", elapsed)
+        ver = cell_text_at(cv, 0u64, "version") ?? "PostgreSQL"
+    }
+
+    let schemas: Vec<str> = []
+    let sr = try {
+        conn.simple_query(build_schemas_sql())?
+    } catch { e => { std.sys.Stdio.eprintln("sqlcompass: schemas query failed: ${pg_error_message(e)}"); [] } }
+    if sr.get_view(0u64) is .Some(s0) {
+        let cs = convert_pg_result(s0.clone(), "", 0u64)
+        for i in 0u64..cs.row_count {
+            if cell_text_at(cs, i, "schema_name") is .Some(sn) {
+                schemas.push(sn)
+            }
+        }
+    }
+    if schemas.len() == 0u64 { schemas.push("public") }
+
+    let dbs: Vec<str> = []
+    let dr = try {
+        conn.simple_query("SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname ASC;")?
+    } catch { e => { std.sys.Stdio.eprintln("sqlcompass: databases query failed: ${pg_error_message(e)}"); [] } }
+    if dr.get_view(0u64) is .Some(d0) {
+        let cd = convert_pg_result(d0.clone(), "", 0u64)
+        for i in 0u64..cd.row_count {
+            if cell_text_at(cd, i, "datname") is .Some(dn) {
+                dbs.push(dn)
+            }
+        }
+    }
+
+    ConnectMeta {
+        ok: true
+        database: db_name
+        version: ver
+        latency_ms: elapsed
+        schemas: move schemas
+        databases: move dbs
+    }
+}
+
+pub fn run_pg_sql(uri: str, sql: str) -> QueryResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let start = std.perf.now_ns()
+    let cfg = try { parse_pg_config(uri)? } catch {
+        e => return QueryResult { query: sql.clone(), error: pg_error_message(e) }
+    }
+    let conn = try { pg.connect(cfg)? } catch {
+        e => return QueryResult { query: sql.clone(), error: pg_error_message(e) }
+    }
+    defer conn.close()
+    let res = try { conn.simple_query(sql)? } catch {
+        e => return QueryResult {
+            execution_time_ms: (std.perf.now_ns() - start) / 1_000_000u64
+            query: sql.clone()
+            error: pg_error_message(e)
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    if res.len() == 0u64 {
+        return QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+    let last_idx = res.len() - 1u64
+    match res.get_view(last_idx) {
+        .Some(r) => convert_pg_result(r.clone(), sql, elapsed)
+        .None => QueryResult { execution_time_ms: elapsed, query: sql.clone() }
+    }
+}
+
+pub fn fetch_pg_tables(uri: str, schema: str) -> Vec<TableInfo>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let sch = if schema.trim().len() == 0u64 { "public" } else { schema.trim() }
+    let sql = "SELECT c.relname AS table_name, n.nspname AS table_schema, c.reltuples::bigint AS estimated_rows, pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${quote_literal(sch)} AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC;"
+    let res = run_pg_sql(uri, sql)
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<TableInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "table_name") ?? ""
+        if name.len() == 0u64 { continue }
+        let rows_str = cell_text_at(res, i, "estimated_rows") ?? "0"
+        let rc = std.num.parse_i64(rows_str) ?? 0i64
+        if rc < 0i64 { rc = 0i64 }
+        let size = cell_text_at(res, i, "total_size") ?? "0 kB"
+        out.push(TableInfo { name, schema: sch.clone(), row_count: rc, total_size: size })
+    }
+    out
+}
+
+pub fn fetch_pg_structure(uri: str, schema: str, table: str) -> Vec<ColumnInfo>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    parse_structure_result(run_pg_sql(uri, build_structure_sql(schema, table)))
+}
+
+pub fn fetch_pg_indexes(uri: str, schema: str, table: str) -> Vec<IndexInfo>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let sql = "SELECT i.relname AS index_name, CASE WHEN ix.indisunique THEN 'true' ELSE 'false' END AS is_unique, CASE WHEN ix.indisprimary THEN 'true' ELSE 'false' END AS is_primary, string_agg(a.attname, ', ' ORDER BY array_position(ix.indkey, a.attnum)) AS column_names FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_index ix ON ix.indrelid = t.oid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) WHERE t.relname = ${quote_literal(table)} AND n.nspname = ${quote_literal(schema)} GROUP BY i.relname, ix.indisunique, ix.indisprimary ORDER BY ix.indisprimary DESC, i.relname ASC;"
+    let res = run_pg_sql(uri, sql)
+    if res.error.len() > 0u64 { return [] }
+    let out: Vec<IndexInfo> = []
+    for i in 0u64..res.row_count {
+        let name = cell_text_at(res, i, "index_name") ?? ""
+        let uniq = (cell_text_at(res, i, "is_unique") ?? "false") == "true"
+        let prim = (cell_text_at(res, i, "is_primary") ?? "false") == "true"
+        let cols = cell_text_at(res, i, "column_names") ?? ""
+        out.push(IndexInfo { name, columns: cols, is_unique: uniq, is_primary: prim })
+    }
+    out
+}
+
+pub fn fetch_pg_foreign_keys(uri: str, schema: str, table: str) -> Vec<ForeignKeyInfo>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    parse_foreign_keys_result(run_pg_sql(uri, build_foreign_keys_sql(schema, table)))
+}
+
+priv fn restore_fk_role(mut tgt: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let ok = try { let _ = tgt.simple_query("SET session_replication_role = 'origin';")?; true } catch { e => { std.sys.Stdio.eprintln("sqlcompass: failed to restore FK role: ${pg_error_message(e)}"); false } }
+    if !ok { std.sys.Stdio.eprintln("sqlcompass: session_replication_role may still be replica") }
+}
+
+pub fn run_pg_transfer(
+    source_uri: str,
+    target_uri: str,
+    schema: str,
+    table_names: Vec<str>,
+    mode: TransferMode,
+    disable_fk: bool,
+) -> TransferSummary
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    let start = std.perf.now_ns()
+    if source_uri.trim().len() == 0u64 || target_uri.trim().len() == 0u64 {
+        return TransferSummary { message: "Source and Target URIs are required." }
+    }
+    let src_cfg = try { parse_pg_config(source_uri)? } catch {
+        e => return TransferSummary { message: "Source URL error: ${pg_error_message(e)}" }
+    }
+    let tgt_cfg = try { parse_pg_config(target_uri)? } catch {
+        e => return TransferSummary { message: "Target URL error: ${pg_error_message(e)}" }
+    }
+    let src = try { pg.connect(src_cfg)? } catch {
+        e => return TransferSummary { message: "Source connect error: ${pg_error_message(e)}" }
+    }
+    defer src.close()
+    let tgt = try { pg.connect(tgt_cfg)? } catch {
+        e => return TransferSummary { message: "Target connect error: ${pg_error_message(e)}" }
+    }
+    defer tgt.close()
+
+    if disable_fk {
+        let _ = try { tgt.simple_query("SET session_replication_role = 'replica';")? } catch {
+            e => return TransferSummary { message: "FK bypass failed: ${pg_error_message(e)}" }
+        }
+    }
+
+    let tables_copied: u64 = 0u64
+    let rows_copied: u64 = 0u64
+    let sch = if schema.trim().len() == 0u64 { "public" } else { schema.trim() }
+
+    for tname in table_names {
+        let tbl = tname.trim()
+        if tbl.len() == 0u64 { continue }
+        let full_tbl = "${quote_ident(sch)}.${quote_ident(tbl)}"
+        if mode is .FullReplace {
+            let _ = try { tgt.simple_query("TRUNCATE TABLE $full_tbl CASCADE;")? } catch {
+                e => {
+                    if disable_fk { restore_fk_role(mut tgt) }
+                    return TransferSummary { message: "Truncate $tbl failed: ${pg_error_message(e)}" }
+                }
+            }
+        }
+        let sres = try { src.simple_query("SELECT * FROM $full_tbl;")? } catch {
+            e => {
+                if disable_fk { restore_fk_role(mut tgt) }
+                return TransferSummary { message: "Read $tbl failed: ${pg_error_message(e)}" }
+            }
+        }
+        if sres.get_view(0u64) is .Some(raw_r) {
+            let qr = convert_pg_result(raw_r.clone(), "", 0u64)
+            let qcols: Vec<str> = []
+            for c in qr.columns { qcols.push(quote_ident(c)) }
+            let col_list = std.text.join(qcols, ", ")
+            for row in qr.rows {
+                let vals: Vec<str> = []
+                for cell in row {
+                    match cell {
+                        .Some(s) => vals.push(quote_literal(s))
+                        .None => vals.push("NULL")
+                    }
+                }
+                let val_list = std.text.join(vals, ", ")
+                let ins = "INSERT INTO $full_tbl ($col_list) VALUES ($val_list) ON CONFLICT DO NOTHING;"
+                let _ = try { tgt.simple_query(ins)? } catch {
+                    e => {
+                        if disable_fk { restore_fk_role(mut tgt) }
+                        return TransferSummary { message: "Insert into $tbl failed: ${pg_error_message(e)}" }
+                    }
+                }
+                rows_copied += 1u64
+            }
+        }
+        tables_copied += 1u64
+    }
+
+    if disable_fk {
+        restore_fk_role(mut tgt)
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1_000_000u64
+    TransferSummary {
+        ok: true
+        tables_copied
+        rows_copied
+        elapsed_ms: elapsed
+        message: "Transferred $rows_copied rows across $tables_copied table(s) in ${elapsed}ms."
+    }
+}

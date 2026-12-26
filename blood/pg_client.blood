@@ -69,6 +69,27 @@ pub fn json_escape_string(s: str) -> str {
 // Pure SQL builders (unit-tested without network)
 // ---------------------------------------------------------------------------
 
+pub fn apply_uri_options(uri: str, ssl_mode: str, timeout_sec: str) -> str {
+    let out = uri.trim()
+    if out.len() == 0u64 { return out }
+    let has_query = out.contains("?")
+    let ssl = std.text.lower(ssl_mode.trim())
+    if ssl.len() > 0u64 && ssl != "prefer" && !std.text.lower(out).contains("sslmode=") {
+        let sep = if has_query { "&" } else { "?" }
+        out.push("${sep}sslmode=$ssl")
+        has_query = true
+    }
+    let to_str = timeout_sec.trim()
+    if to_str.len() > 0u64 && !std.text.lower(out).contains("connect_timeout=") {
+        let secs = try { std.num.parse_u64(to_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        if secs > 0u64 && secs != 10u64 {
+            let sep = if has_query { "&" } else { "?" }
+            out.push("${sep}connect_timeout=$secs")
+        }
+    }
+    out
+}
+
 pub fn clamp_limit(limit: u64) -> u64 {
     if limit == 0u64 { 50u64 }
     else if limit > 1000u64 { 1000u64 }
@@ -337,7 +358,7 @@ pub fn test_pg_connection(uri: str) -> TestConnResult
 }
 
 pub fn connect_pg_meta(uri: str) -> ConnectMeta
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
 {
     let start = std.perf.now_ns()
     let cfg = try { pg.Config.from_url(uri)? } catch {
@@ -364,7 +385,7 @@ pub fn connect_pg_meta(uri: str) -> ConnectMeta
         conn.simple_query(
             "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_toast','pg_temp_1','pg_toast_temp_1') ORDER BY CASE WHEN schema_name = 'public' THEN 0 ELSE 1 END, schema_name ASC;"
         )?
-    } catch { e => { dbg(pg_error_message(e)); [] } }
+    } catch { e => { std.sys.Stdio.eprintln("sqlcompass: schemas query failed: ${pg_error_message(e)}"); [] } }
     if sr.get_view(0u64) is .Some(s0) {
         let cs = convert_pg_result(s0.clone(), "", 0u64)
         for i in 0u64..cs.row_count {
@@ -378,7 +399,7 @@ pub fn connect_pg_meta(uri: str) -> ConnectMeta
     let dbs: Vec<str> = []
     let dr = try {
         conn.simple_query("SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname ASC;")?
-    } catch { e => { dbg(pg_error_message(e)); [] } }
+    } catch { e => { std.sys.Stdio.eprintln("sqlcompass: databases query failed: ${pg_error_message(e)}"); [] } }
     if dr.get_view(0u64) is .Some(d0) {
         let cd = convert_pg_result(d0.clone(), "", 0u64)
         for i in 0u64..cd.row_count {
@@ -520,9 +541,9 @@ pub fn fetch_pg_foreign_keys(uri: str, schema: str, table: str) -> Vec<ForeignKe
     out
 }
 
-priv fn restore_fk_role(mut tgt: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
-    let ok = try { let _ = tgt.simple_query("SET session_replication_role = 'origin';")?; true } catch { e => { dbg(pg_error_message(e)); false } }
-    if !ok { let _ = dbg("failed to restore session_replication_role") }
+priv fn restore_fk_role(mut tgt: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let ok = try { let _ = tgt.simple_query("SET session_replication_role = 'origin';")?; true } catch { e => { std.sys.Stdio.eprintln("sqlcompass: failed to restore FK role: ${pg_error_message(e)}"); false } }
+    if !ok { std.sys.Stdio.eprintln("sqlcompass: session_replication_role may still be replica") }
 }
 
 pub fn run_pg_transfer(
@@ -533,7 +554,7 @@ pub fn run_pg_transfer(
     mode: TransferMode,
     disable_fk: bool,
 ) -> TransferSummary
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
 {
     let start = std.perf.now_ns()
     if source_uri.trim().len() == 0u64 || target_uri.trim().len() == 0u64 {

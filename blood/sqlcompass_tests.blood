@@ -138,3 +138,26 @@ test "headless UI renders connection page and creates a new tab" {
     assert s.tabs.len() == 2u64
     assert s.active_tab == 1u64
 }
+
+test "apply_uri_options appends sslmode and connect_timeout without duplicating" {
+    let base = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
+    assert apply_uri_options(base, "prefer", "10") == base
+    assert apply_uri_options(base, "disable", "5") == "${base}?sslmode=disable&connect_timeout=5"
+    let with_q = "${base}?application_name=sqlcompass"
+    assert apply_uri_options(with_q, "require", "10") == "${with_q}&sslmode=require"
+    let already = "${base}?sslmode=disable&connect_timeout=3"
+    assert apply_uri_options(already, "require", "20") == already
+}
+
+test "store decodes Electron/Go JSON with omitted optional fields" {
+    provide { std.sys.MemFs } {
+        let legacy = "[{\"id\":\"abc\",\"name\":\"Old Conn\",\"connectionString\":\"postgresql://127.0.0.1:5432/postgres\",\"type\":\"postgresql\"}]"
+        std.sys.Fs.make_dir_all("/mem/.sqlcompass")?
+        std.sys.write_text("/mem/.sqlcompass/legacy.json", legacy)?
+        let loaded = load_connections_from("/mem/.sqlcompass/legacy.json")
+        assert loaded.len() == 1u64
+        assert loaded[0].id == "abc"
+        assert loaded[0].name == "Old Conn"
+        assert !loaded[0].is_favorite
+    }
+}

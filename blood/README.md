@@ -5,6 +5,8 @@ A full native Windows desktop rebuild of **SQLCompass** written in [Blood](https
 - **`pkg/ui` + `pkg/ui/app`** — GPU-accelerated native Win32 / Direct3D 12 / DirectWrite desktop UI (zero Electron, React, or WebView2).
 - **`pkg/pg`** — Pure Blood PostgreSQL v3.0 wire-protocol client (with optional TLS 1.3 via `pkg/tls` and SCRAM-SHA-256).
 
+Produces a standalone **~3.53 MB** native Windows executable (`dist\SQLCompass-blood.exe`).
+
 > **Note:** Blood (`v0.0.23`) is early pre-alpha, Windows `pkg/ui` is experimental, and Blood's crypto/TLS are unaudited.
 
 ## Features
@@ -57,6 +59,7 @@ powershell -ExecutionPolicy Bypass -File ..\scripts\embed-win-icon.ps1 -ExePath 
 
 ```powershell
 .\dist\SQLCompass-blood.exe --version
+.\dist\SQLCompass-blood.exe --test-pg "postgresql://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
 .\dist\SQLCompass-blood.exe
 ```
 

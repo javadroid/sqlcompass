@@ -15,6 +15,7 @@
   </p>
 
   [![License: MIT](https://img.shields.io/badge/License-MIT-00ED64.svg?style=flat-square)](LICENSE)
+  [![Blood](https://img.shields.io/badge/Blood-v0.0.23-00ED64?style=flat-square)](https://github.com/anomalyco/blood)
   [![Electron](https://img.shields.io/badge/Electron-33.x-001E2B?style=flat-square&logo=electron)](https://www.electronjs.org/)
   [![React](https://img.shields.io/badge/React-18.x-00ED64?style=flat-square&logo=react)](https://react.dev/)
   [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-0498EC?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
@@ -29,6 +30,7 @@ Get the latest release for Windows 10 and 11:
 
 | Package Type | Architecture | File Size | Features | Direct Download |
 | :--- | :--- | :--- | :--- | :--- |
+| 🩸 **Native Blood Edition (`blood` branch)** | `x64` | **~3.53 MB** | **96% smaller!** Zero Electron/React/WebView2. GPU-accelerated native Win32 / Direct3D 12 / DirectWrite UI + pure Blood PostgreSQL client. | [Build from source (`blood/README.md`)](blood/README.md) |
 | 🚀 **Go Ultra-Light Edition** | `x64` | **~13.2 MB** | **84% smaller!** Native Windows WebView2 runtime + embedded React frontend + pure Go drivers. Instant startup. | [**Download Go Edition (.exe)**](https://github.com/javadroid/sqlcompass/releases/download/v1.0.0/SQLCompass-go.exe) |
 | 🪟 **Setup Installer (Electron)** | `x64` | ~92 MB | **Standard.** Desktop & Start Menu shortcuts, custom Compass icon, and clean uninstaller. | [**Download Installer (.exe)**](https://github.com/javadroid/sqlcompass/releases/download/v1.0.0/SQLCompass-Setup-1.0.0.exe) |
 | ⚡ **Portable Executable (Electron)** | `x64` | ~82 MB | Zero installation required. Bundles full Chromium engine. | [**Download Portable (.exe)**](https://github.com/javadroid/sqlcompass/releases/download/v1.0.0/SQLCompass-1.0.0.exe) |
@@ -39,12 +41,27 @@ Get the latest release for Windows 10 and 11:
 
 ### ⚡ Size & Performance Comparison
 
-| Metric | Electron Version | Go Ultra-Light Edition | Difference |
+| Metric | Electron Version | Go Ultra-Light Edition | Native Blood Edition |
 | :--- | :--- | :--- | :--- |
-| **Binary Size** | ~82.2 MB - 92.1 MB | **13.2 MB** | **~85% smaller** (6.2x reduction) |
-| **Idle Memory (RAM)** | ~180 MB - 250 MB | **~45 MB - 60 MB** | **~75% less RAM** |
-| **Cold Launch Time** | ~1.5s - 2.5s | **< 0.2s** | **Instantaneous** |
-| **Underlying Engine** | Bundled Chromium + Node.js | Windows Evergreen WebView2 + Pure Go | Native OS WebView integration |
+| **Binary Size** | ~82.2 MB - 92.1 MB | **13.2 MB** | **3.53 MB** (~96% smaller) |
+| **Idle Memory (RAM)** | ~180 MB - 250 MB | **~45 MB - 60 MB** | Native Direct3D 12 (no browser/WebView) |
+| **Cold Launch Time** | ~1.5s - 2.5s | **< 0.2s** | Instant native Win32 startup |
+| **Underlying Engine** | Bundled Chromium + Node.js | Windows Evergreen WebView2 + Pure Go | Win32 / D3D12 / DirectWrite + Pure Blood (`pkg/ui`, `pkg/pg`) |
+
+---
+
+## 🩸 Native Blood Edition (`blood/`)
+
+This branch includes a full native Windows desktop rebuild of SQLCompass written in [Blood](https://github.com/anomalyco/blood) (`v0.0.23`), producing a standalone **3.53 MB** executable (`dist/SQLCompass-blood.exe`) with zero Electron, React, or WebView2 runtime dependency.
+
+* **Non-Blocking Background DB Worker**: Dedicated OS thread (`std.tasks.PoolTasks` + `std.sync.Channel`) with a persistent 2-slot LRU `pg.Conn` cache and automatic reconnect on stale sockets — keeps the Win32 UI responsive with an animated **Loading** banner (no "(Not Responding)").
+* **Fast `pg_catalog` & Multi-Statement Batching**: Metadata, structure, and foreign-key queries hit `pg_catalog` directly; connect and table loads batch queries into single `simple_query` round-trips, and **Indexes** / **Foreign Keys** lazy-load when opened.
+* **MongoDB-Style JSON `WHERE` Filter**: Filter with JSON objects by default (e.g. `{"status": "active", "age": {"$gte": 18}}`, `$ne`, `$in`, `$nin`, `$like`, `$ilike`, `$regex`, `$is_null`, `$exists`, `$and`, `$or`, `$not`), with inline validation, compiled SQL preview, and a **Switch to SQL / JSON** toggle.
+* **Multi-Row Selection & Bulk Actions**: Checkboxes across Table/JSON/Cards views, **Shift+Click** range selection, select-all/clear, **Batch Edit Column**, and **Delete Selected** on a single connection.
+* **Native Win32 Right-Click Context Menus**: Right-click menus on tabs, sidebar tables, data rows, and saved connection cards (dismiss with click outside or `Esc`).
+* **Multi-DB Tabs & Double-Click Tables**: Open independent tabs across databases (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`), double-click a table (or click `+`) to open it in a new tab, and share `%USERPROFILE%\.sqlcompass\sqlcompass_connections.json` with the Electron & Go editions.
+
+> See [`blood/README.md`](blood/README.md) for prerequisites, build/test commands, module layout, and CLI flags (`--version`, `--test-pg`).
 
 ---
 

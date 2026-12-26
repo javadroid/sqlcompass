@@ -12,13 +12,6 @@ pub fn draw_connection_page(s: AppState, mut v: ui.View<Msg>) {
         border: .Some(border_subtle())
         pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 }
     })
-    let logo_st = v.style(ui.Style {
-        radius: 10.0
-        corners: .Squircle
-        bg: .Some(accent_green_dark())
-        color: .Some(accent_green())
-        font: ui.Font.aligned(18.0, ui.FACE_BOLD, .Center)
-    })
     let h1_st = v.style(ui.Style {
         color: .Some(text_white())
         font: ui.Font.sized(20.0, ui.FACE_BOLD)
@@ -76,7 +69,7 @@ pub fn draw_connection_page(s: AppState, mut v: ui.View<Msg>) {
         v.col("conn_inner", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
             // Top Header Banner
             v.row("conn_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, style: header_border_st }) { mut v =>
-                v.text_box("logo", "C", .Fixed { pt: 40.0 }, .Fixed { pt: 40.0 }, logo_st)
+                draw_compass_logo(mut v, "logo", 42.0)
                 v.col("conn_title_col", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                     v.text("h1", "Connect to Database", h1_st)
                     v.text("sub", "Paste connection string or select a saved connection to open in this tab", sub_st)

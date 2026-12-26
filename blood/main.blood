@@ -752,7 +752,7 @@ pub fn open_table_in_new_tab(mut s: AppState, tbl: TableInfo)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, WinIcon } {
         let args = std.os.args()
         for i in 0u64..args.len() {
             let a = args.get_cloned(i) ?? ""
@@ -782,6 +782,7 @@ pub fn main() -> u8 {
                 return 0u8
             }
         }
+        WinIcon.install()
         let saved = load_connections()
         let state = AppState.new(move saved)
         ui.app.run(

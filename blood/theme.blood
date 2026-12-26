@@ -194,3 +194,55 @@ pub fn make_danger_btn_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
         font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
     })
 }
+
+/// Draws the LeafyGreen SQLCompass vector emblem (dark circular dial, green rim,
+/// cardinal ticks, 4-face compass needle pointing NE, and center pivot ring).
+pub fn draw_compass_logo<Msg>(mut v: ui.View<Msg>, key: str, size: f32) {
+    let ring_w: f32 = if size * 0.055 < 1.5 { 1.5 } else { size * 0.055 }
+    let shell_st = v.style(ui.Style {
+        radius: size / 2.0
+        corners: .Circle
+        bg: .Some(bg_input())
+        border_w: ring_w
+        border: .Some(accent_green())
+        clip_children: true
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: shell_st }) { mut v =>
+        v.canvas_static("${key}_glyph", ui.Size { w: size, h: size }) { mut ctx =>
+            let cx = size / 2.0
+            let cy = size / 2.0
+            let inner_r = size * 0.39
+            let tick_len = size * 0.09
+            let tick_w: f32 = if size * 0.045 < 1.1 { 1.1 } else { size * 0.045 }
+            let tick_st = ui.canvas.StrokeStyle { width: tick_w, ink: accent_green(), caps: 1u32 }
+
+            // 4 cardinal ticks (N, S, W, E)
+            ctx.line(ui.canvas.Pt { x: cx, y: cy - inner_r }, ui.canvas.Pt { x: cx, y: cy - inner_r + tick_len }, tick_st)
+            ctx.line(ui.canvas.Pt { x: cx, y: cy + inner_r }, ui.canvas.Pt { x: cx, y: cy + inner_r - tick_len }, tick_st)
+            ctx.line(ui.canvas.Pt { x: cx - inner_r, y: cy }, ui.canvas.Pt { x: cx - inner_r + tick_len, y: cy }, tick_st)
+            ctx.line(ui.canvas.Pt { x: cx + inner_r, y: cy }, ui.canvas.Pt { x: cx + inner_r - tick_len, y: cy }, tick_st)
+
+            // 4-face compass needle pointing NE (-45 deg)
+            let d_len = size * 0.245
+            let d_w = size * 0.085
+            let center = ui.canvas.Pt { x: cx, y: cy }
+            let tip_ne = ui.canvas.Pt { x: cx + d_len, y: cy - d_len }
+            let tip_sw = ui.canvas.Pt { x: cx - d_len, y: cy + d_len }
+            let side_nw = ui.canvas.Pt { x: cx - d_w, y: cy - d_w }
+            let side_se = ui.canvas.Pt { x: cx + d_w, y: cy + d_w }
+
+            ctx.tri_solid(center, tip_ne, side_nw, accent_green(), 0u32)
+            ctx.tri_solid(center, tip_ne, side_se, accent_green_mid(), 0u32)
+            ctx.tri_solid(center, tip_sw, side_se, ui.Color.from_rgb(0xf0f5f2, 1.0), 0u32)
+            ctx.tri_solid(center, tip_sw, side_nw, text_muted(), 0u32)
+
+            // Center pivot ring
+            let pivot_r = size * 0.08
+            let full_turn: f32 = 6.2831853
+            let outer_st = ui.canvas.StrokeStyle { width: if size * 0.06 < 1.5 { 1.5 } else { size * 0.06 }, ink: bg_root() }
+            ctx.ring(center, pivot_r, 0.0, full_turn, 1.0, outer_st)
+            let inner_st = ui.canvas.StrokeStyle { width: if size * 0.05 < 1.2 { 1.2 } else { size * 0.05 }, ink: accent_green() }
+            ctx.ring(center, pivot_r * 0.35, 0.0, full_turn, 1.0, inner_st)
+        }
+    }
+}

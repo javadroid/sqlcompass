@@ -1,0 +1,6 @@
+/// Win32 taskbar and titlebar icon installer for SQLCompass native window.
+namespace sqlcompass
+
+pub extern service WinIcon {
+    fn install() -> () = "sqlcompass_install_win_icon"
+}

@@ -10,4 +10,12 @@
         Grant { via: ["pg", "tls"], caps: [.Fs] }
         Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["sqlcompass_*"]
+        windows: Link {
+            c_sources: ["win_icon.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32"]
+        }
+    } }
 }

@@ -45,6 +45,7 @@ blood check --all-errors
 blood lint
 blood test
 blood build sqlcompass.main -o ..\dist\SQLCompass-blood.exe
+powershell -ExecutionPolicy Bypass -File ..\scripts\embed-win-icon.ps1 -ExePath ..\dist\SQLCompass-blood.exe -IconPath ..\build\icon.ico
 ```
 
 ## Run

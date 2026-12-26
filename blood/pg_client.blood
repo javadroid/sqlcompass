@@ -69,6 +69,48 @@ pub fn json_escape_string(s: str) -> str {
 // Pure SQL builders (unit-tested without network)
 // ---------------------------------------------------------------------------
 
+/// Strips query parameters unsupported by Blood's `pkg/pg` (e.g. Neon's `channel_binding`,
+/// Prisma/Supabase `pgbouncer`/`schema`/`connection_limit`) and maps `sslmode=verify-ca`
+/// to `sslmode=verify-full` while leaving the saved/displayed URI untouched.
+pub fn sanitize_pg_uri(uri: str) -> str {
+    let trimmed = uri.trim()
+    let q_idx = try { trimmed.find("?")? } catch { std.NotFound { .. } => return trimmed }
+    let base = trimmed[0u64..q_idx].clone()
+    let query = trimmed[(q_idx + 1u64)..].clone()
+    let kept: Vec<str> = []
+    let parts = query.split("&")
+    for part in parts {
+        let p = part.trim()
+        if p.len() == 0u64 { continue }
+        let eq_opt: Option<u64> = try { .Some(p.find("=")?) } catch { std.NotFound { .. } => .None }
+        let (key_raw, val_raw) = match eq_opt {
+            .Some(eq) => (p[0u64..eq].clone(), p[(eq + 1u64)..].clone())
+            .None => (p.clone(), "")
+        }
+        let key = std.text.lower(key_raw.trim())
+        if key == "sslmode" {
+            let vlow = std.text.lower(val_raw.trim())
+            if vlow == "verify-ca" {
+                kept.push("sslmode=verify-full")
+            } else {
+                kept.push(p.clone())
+            }
+        } else if key == "application_name" || key == "options" || key == "connect_timeout" {
+            kept.push(p.clone())
+        }
+    }
+    if kept.len() == 0u64 {
+        base
+    } else {
+        let joined = std.text.join(kept, "&")
+        "${base}?$joined"
+    }
+}
+
+priv fn parse_pg_config(uri: str) -> pg.Config fails { pg.Error } {
+    pg.Config.from_url(sanitize_pg_uri(uri))?
+}
+
 pub fn apply_uri_options(uri: str, ssl_mode: str, timeout_sec: str) -> str {
     let out = uri.trim()
     if out.len() == 0u64 { return out }
@@ -329,7 +371,7 @@ pub fn test_pg_connection(uri: str) -> TestConnResult
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     let start = std.perf.now_ns()
-    let cfg = try { pg.Config.from_url(uri)? } catch {
+    let cfg = try { parse_pg_config(uri)? } catch {
         e => return TestConnResult { error: pg_error_message(e) }
     }
     let conn = try { pg.connect(cfg)? } catch {
@@ -361,7 +403,7 @@ pub fn connect_pg_meta(uri: str) -> ConnectMeta
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
 {
     let start = std.perf.now_ns()
-    let cfg = try { pg.Config.from_url(uri)? } catch {
+    let cfg = try { parse_pg_config(uri)? } catch {
         e => return ConnectMeta { error: pg_error_message(e) }
     }
     let db_name = cfg.database.clone()
@@ -423,7 +465,7 @@ pub fn run_pg_sql(uri: str, sql: str) -> QueryResult
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     let start = std.perf.now_ns()
-    let cfg = try { pg.Config.from_url(uri)? } catch {
+    let cfg = try { parse_pg_config(uri)? } catch {
         e => return QueryResult { query: sql.clone(), error: pg_error_message(e) }
     }
     let conn = try { pg.connect(cfg)? } catch {
@@ -560,10 +602,10 @@ pub fn run_pg_transfer(
     if source_uri.trim().len() == 0u64 || target_uri.trim().len() == 0u64 {
         return TransferSummary { message: "Source and Target URIs are required." }
     }
-    let src_cfg = try { pg.Config.from_url(source_uri)? } catch {
+    let src_cfg = try { parse_pg_config(source_uri)? } catch {
         e => return TransferSummary { message: "Source URL error: ${pg_error_message(e)}" }
     }
-    let tgt_cfg = try { pg.Config.from_url(target_uri)? } catch {
+    let tgt_cfg = try { parse_pg_config(target_uri)? } catch {
         e => return TransferSummary { message: "Target URL error: ${pg_error_message(e)}" }
     }
     let src = try { pg.connect(src_cfg)? } catch {

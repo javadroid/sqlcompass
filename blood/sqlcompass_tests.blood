@@ -161,3 +161,20 @@ test "store decodes Electron/Go JSON with omitted optional fields" {
         assert !loaded[0].is_favorite
     }
 }
+
+test "sanitize_pg_uri strips unsupported Neon and Prisma params and maps verify-ca" {
+    let neon = "postgresql://u:p@ep-example.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+    let clean_neon = sanitize_pg_uri(neon)
+    assert clean_neon == "postgresql://u:p@ep-example.aws.neon.tech/neondb?sslmode=require"
+    let cfg = pg.Config.from_url(clean_neon)?
+    assert cfg.database == "neondb"
+
+    let prisma = "postgresql://u:p@db.example.com/app?pgbouncer=true&schema=public&connect_timeout=15"
+    assert sanitize_pg_uri(prisma) == "postgresql://u:p@db.example.com/app?connect_timeout=15"
+
+    let vca = "postgresql://u:p@db.example.com/app?sslmode=verify-ca"
+    assert sanitize_pg_uri(vca) == "postgresql://u:p@db.example.com/app?sslmode=verify-full"
+
+    let only_cb = "postgresql://u:p@db.example.com/app?channel_binding=require"
+    assert sanitize_pg_uri(only_cb) == "postgresql://u:p@db.example.com/app"
+}

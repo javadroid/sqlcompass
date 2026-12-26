@@ -134,6 +134,8 @@ pub fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseTab(s.active_tab))
     v.key(.Tab, ui.Mods { cmd: true }, .CycleTabNext)
     v.key(.Tab, ui.Mods { cmd: true, shift: true }, .CycleTabPrev)
+    v.key(.F { n: 12u8 }, ui.Mods {}, .NativeRightClick)
+    v.key(.Escape, ui.Mods {}, .CloseContextMenu)
 
     v.row("tabbar", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .End, gap: 4.0, style: bar_st }) { mut v =>
         v.row("tabs_row", ui.Box { w: .Fill, h: .Fill, align: .End, gap: 4.0 }) { mut v =>
@@ -188,6 +190,17 @@ pub fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
                 let disp_title = truncate_text(tab.display_title(), 26u64)
 
                 v.col_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, min_w: 132.0, max_w: 230.0, style: tab_st }) { mut v =>
+                    let cur_hover = s.hover_target
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Move => {
+                                let tgt = HoverTarget.Tab(i)
+                                if cur_hover != tgt { ui.Reply.Send(Msg.SetHover(tgt)) } else { ui.Reply.Pass }
+                            }
+                            .Down { button: .Right, .. } => ui.Reply.Send(Msg.OpenContextMenu { target: .Tab(i), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                            _ => ui.Reply.Pass
+                        }
+                    }
                     v.rect("top_accent", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: accent_bar_st })
                     v.row("tab_inner", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                         v.rect("dot", ui.Box.fixed(7.0, 7.0).with_style(dot_st))
@@ -217,7 +230,34 @@ pub fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn draw_status_bar(tab: TabSession, mut v: ui.View<Msg>) {
+pub fn draw_loading_banner(s: AppState, mut v: ui.View<Msg>) {
+    if !s.is_loading { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(accent_blue().with_alpha(0.18))
+        border_w: 1.0
+        border: .Some(accent_blue().with_alpha(0.65))
+    })
+    let stripe_st = v.style(ui.Style { bg: .Some(accent_green()) })
+    let txt_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(accent_green())
+        font: ui.Font.sized(10.0, ui.FACE_MONO)
+    })
+    v.row("loading_banner", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 0.0, style: bar_st }) { mut v =>
+        v.rect("lb_stripe", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: stripe_st })
+        v.row("lb_inner", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.text("lb_dot", "●", sub_st)
+            v.text("lb_msg", "Loading: ${s.loading_label} — please wait...", txt_st)
+            v.space()
+            v.text("lb_busy", "WORKING", sub_st)
+        }
+    }
+}
+
+pub fn draw_status_bar(tab: TabSession, is_loading: bool, loading_label: str, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style {
         bg: .Some(bg_input())
         border_w: 1.0
@@ -263,6 +303,12 @@ pub fn draw_status_bar(tab: TabSession, mut v: ui.View<Msg>) {
             }
         }
         v.space()
+        if is_loading {
+            v.text("sb_loading", "Loading: $loading_label...", green_st)
+        }
+        if tab.selected_rows.len() > 0u64 {
+            v.text("sb_sel", "${tab.selected_rows.len()} selected", green_st)
+        }
         if tab.table_data.row_count > 0u64 || tab.table_data.execution_time_ms > 0u64 {
             v.text("sb_rows", "Returned: ${tab.table_data.row_count} rows (${tab.table_data.execution_time_ms}ms)", val_st)
         }

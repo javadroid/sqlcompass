@@ -161,14 +161,16 @@ pub fn draw_connection_page(s: AppState, mut v: ui.View<Msg>) {
 
                     // Primary Actions Row: Connect, Save to List, Test Connection
                     v.row("action_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                        let can_connect = f.uri_field.value.trim().len() > 0u64
+                        let can_connect = f.uri_field.value.trim().len() > 0u64 && !s.is_loading
                         let conn_btn_st = make_primary_btn_style(mut v, !can_connect)
                         let save_btn_st = make_secondary_btn_style(mut v)
                         let test_btn_st = make_secondary_btn_style(mut v)
-                        v.button_styled("connect_btn", "Connect  ->", conn_btn_st, .ConnectFromForm)
+                        let conn_lbl = if s.is_loading { "Connecting..." } else { "Connect  ->" }
+                        let test_lbl = if s.is_loading { "Testing..." } else { "Test Connection" }
+                        v.button_styled("connect_btn", conn_lbl, conn_btn_st, .ConnectFromForm)
                         v.button_styled("save_btn", "Save to List", save_btn_st, .SaveFormConnection)
                         v.space()
-                        v.button_styled("test_btn", "Test Connection", test_btn_st, .TestConnection)
+                        v.button_styled("test_btn", test_lbl, test_btn_st, .TestConnection)
                     }
 
                     // Test result banner
@@ -360,6 +362,17 @@ pub fn draw_connection_page(s: AppState, mut v: ui.View<Msg>) {
                                 let go_btn_st = make_dark_green_btn_style(mut v)
 
                                 v.row_ix(idx, ui.Box { w: .Fill, h: .Hug, style: scard_st, align: .Center, gap: 0.0 }) { mut v =>
+                                    let cur_hover = s.hover_target
+                                    v.on_input { move ev =>
+                                        match ev.kind {
+                                            .Move => {
+                                                let tgt = HoverTarget.SavedConn(idx)
+                                                if cur_hover != tgt { ui.Reply.Send(Msg.SetHover(tgt)) } else { ui.Reply.Pass }
+                                            }
+                                            .Down { button: .Right, .. } => ui.Reply.Send(Msg.OpenContextMenu { target: .SavedConn(idx), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                                            _ => ui.Reply.Pass
+                                        }
+                                    }
                                     v.rect("stripe", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: stripe_st })
                                     v.row("card_body", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
                                         v.text_box("avatar", "PG", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, avatar_st)

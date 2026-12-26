@@ -11,9 +11,10 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.col("app_chrome", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             draw_title_bar(s, mut v)
             draw_tab_bar(s, mut v)
+            draw_loading_banner(s, mut v)
             if s.tabs.get_view(s.active_tab) is .Some(tab) && tab.is_connected {
                 draw_workspace(s, mut v)
-                draw_status_bar(tab.clone(), mut v)
+                draw_status_bar(tab.clone(), s.is_loading, s.loading_label, mut v)
             } else {
                 draw_connection_page(s, mut v)
             }
@@ -23,7 +24,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Active tab loading helpers
+// Active tab & filter helpers
 // ---------------------------------------------------------------------------
 
 priv fn active_tab_uri(tab: TabSession) -> str {
@@ -33,25 +34,54 @@ priv fn active_tab_uri(tab: TabSession) -> str {
     }
 }
 
-priv fn load_table_into_tab(mut tab: TabSession, tbl: TableInfo)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-{
-    let uri = active_tab_uri(tab)
-    if uri.len() == 0u64 { return }
+/// Validates and resolves the active tab's WHERE clause.
+/// In JSON mode, compiles MongoDB-style JSON to PostgreSQL SQL and records any error/preview.
+pub fn resolve_where_clause(mut tab: TabSession) -> Option<str> {
+    if !tab.filter_is_json {
+        tab.filter_error = ""
+        tab.compiled_where_preview = ""
+        return .Some(tab.where_field.value.trim())
+    }
+    let compiled = try { compile_json_where(tab.where_field.value)? } catch {
+        e => {
+            tab.filter_error = e.message
+            tab.compiled_where_preview = ""
+            return .None
+        }
+    }
+    tab.filter_error = ""
+    tab.compiled_where_preview = compiled.clone()
+    .Some(compiled)
+}
+
+priv fn build_tab_filter(tab: TabSession, where_sql: str) -> QueryFilter {
+    let lim = std.num.parse_u64(tab.limit_field.value.trim()) ?? 50u64
+    let off = std.num.parse_u64(tab.offset_field.value.trim()) ?? 0u64
+    QueryFilter {
+        where_clause: where_sql.clone()
+        select_clause: tab.select_field.value.clone()
+        order_by: tab.order_field.value.clone()
+        limit: lim
+        offset: off
+    }
+}
+
+priv fn apply_table_bundle(mut tab: TabSession, tbl: TableInfo, move bundle: TableBundle, reset_filters: bool) {
     tab.active_table = .Some(tbl.clone())
-    tab.sub_tab = .Data
-    tab.selected_row = .None
-    tab.where_field.set("")
-    tab.select_field.set("*")
-    tab.order_field.set("")
-    tab.limit_field.set("50")
-    tab.offset_field.set("0")
-    let filter = QueryFilter {}
-    let data_sql = build_table_data_sql(tbl.schema, tbl.name, filter)
-    tab.table_data = run_pg_sql(uri, data_sql)
-    tab.structure = fetch_pg_structure(uri, tbl.schema, tbl.name)
-    tab.indexes = fetch_pg_indexes(uri, tbl.schema, tbl.name)
-    tab.foreign_keys = fetch_pg_foreign_keys(uri, tbl.schema, tbl.name)
+    tab.clear_selection()
+    tab.filter_error = ""
+    tab.compiled_where_preview = ""
+    if reset_filters {
+        tab.where_field.set(if tab.filter_is_json { "{}" } else { "" })
+        tab.select_field.set("*")
+        tab.order_field.set("")
+        tab.limit_field.set("50")
+        tab.offset_field.set("0")
+    }
+    tab.table_data = move bundle.data
+    tab.structure = move bundle.structure
+    tab.indexes = move bundle.indexes
+    tab.foreign_keys = move bundle.foreign_keys
     tab.status_msg = ""
     tab.status_is_err = false
 }
@@ -62,17 +92,21 @@ priv fn refresh_active_table_data(mut tab: TabSession)
     let .Some(tbl) = tab.active_table.clone() else { return }
     let uri = active_tab_uri(tab)
     if uri.len() == 0u64 { return }
-    let lim = std.num.parse_u64(tab.limit_field.value.trim()) ?? 50u64
-    let off = std.num.parse_u64(tab.offset_field.value.trim()) ?? 0u64
-    let filter = QueryFilter {
-        where_clause: tab.where_field.value.clone()
-        select_clause: tab.select_field.value.clone()
-        order_by: tab.order_field.value.clone()
-        limit: lim
-        offset: off
-    }
+    let .Some(where_sql) = resolve_where_clause(mut tab) else { return }
+    let filter = build_tab_filter(tab, where_sql)
     let sql = build_table_data_sql(tbl.schema, tbl.name, filter)
     tab.table_data = run_pg_sql(uri, sql)
+    tab.clear_selection()
+}
+
+priv fn collect_selected_rows(tab: TabSession, indices: Vec<u64>) -> Vec<Vec<Option<str>>> {
+    let out: Vec<Vec<Option<str>>> = []
+    for ri in indices {
+        if tab.table_data.rows.get_cloned(ri) is .Some(r) {
+            out.push(move r)
+        }
+    }
+    out
 }
 
 // Replace tab at `idx` cleanly without relying on Vec indexing mutation tricks
@@ -91,24 +125,330 @@ priv fn update_tab_at(mut s: AppState, idx: u64, update: |mut TabSession| -> ())
 }
 
 // ---------------------------------------------------------------------------
+// Async-feel job queueing (paints loading banner before executing PG I/O)
+// ---------------------------------------------------------------------------
+
+priv fn queue_job(mut s: AppState, label: str, move job: PendingJob, mut cmds: ui.Cmds<Msg>) {
+    if s.is_loading { return }
+    s.context_menu.open = false
+    s.is_loading = true
+    s.loading_label = label.clone()
+    s.pending_job = .Some(move job)
+    cmds.after(std.time.millis(16i64), .ExecutePendingJob)
+}
+
+priv fn execute_job(mut s: AppState, move job: PendingJob)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    match move job {
+        .TestConn { uri } => {
+            let res = test_pg_connection(uri)
+            s.conn_form.test_ok = .Some(res.ok)
+            s.conn_form.test_msg = if res.ok {
+                "Connected (${res.latency_ms}ms) - ${truncate_text(res.version, 44u64)}"
+            } else {
+                res.error
+            }
+        }
+        .Connect { uri, name, tag, color } => {
+            connect_active_tab(mut s, uri, name, tag, color)
+        }
+        .RefreshTables => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let uri = active_tab_uri(t)
+                if uri.len() > 0u64 {
+                    t.tables = fetch_pg_tables(uri, t.active_schema)
+                    t.status_msg = "Refreshed ${t.tables.len()} tables."
+                    t.status_is_err = false
+                }
+            }
+        }
+        .SelectSchema(schema) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                t.active_schema = schema.clone()
+                let uri = active_tab_uri(t)
+                if uri.len() > 0u64 {
+                    let sb = fetch_schema_bundle(uri, schema)
+                    if sb.ok {
+                        t.tables = move sb.tables
+                        match sb.first_table {
+                            .Some(first) => {
+                                t.sub_tab = .Data
+                                apply_table_bundle(mut t, first, move sb.first_bundle, true)
+                            }
+                            .None => {
+                                t.active_table = .None
+                                t.clear_selection()
+                                t.table_data = QueryResult {}
+                                t.structure = []
+                                t.indexes = []
+                                t.foreign_keys = []
+                            }
+                        }
+                    } else {
+                        t.status_msg = sb.error
+                        t.status_is_err = true
+                    }
+                }
+            }
+        }
+        .LoadTable(tbl) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let uri = active_tab_uri(t)
+                if uri.len() > 0u64 {
+                    let bundle = fetch_table_bundle(uri, tbl.schema, tbl.name, QueryFilter {})
+                    apply_table_bundle(mut t, tbl, move bundle, true)
+                }
+            }
+        }
+        .OpenTableNewTab(tbl) => {
+            open_table_in_new_tab(mut s, tbl)
+        }
+        .RunFilter => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => refresh_active_table_data(mut t) }
+        }
+        .RunRawSql => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let uri = active_tab_uri(t)
+                let sql = t.sql_field.value.trim()
+                if uri.len() > 0u64 && sql.len() > 0u64 {
+                    t.sql_result = run_pg_sql(uri, sql)
+                }
+            }
+        }
+        .SaveRow { is_edit, row_index, values } => {
+            let err_out = ""
+            let ok = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                let sql_opt: Option<str> = if is_edit {
+                    match t.table_data.rows.get_view(row_index) {
+                        .Some(old_r) => build_update_sql(tbl.schema, tbl.name, t.structure, old_r.clone(), values, t.table_data.columns)
+                        .None => .None
+                    }
+                } else {
+                    build_insert_sql(tbl.schema, tbl.name, t.structure, values)
+                }
+                match sql_opt {
+                    .Some(sql) => {
+                        let res = run_pg_sql(uri, sql)
+                        if res.error.len() > 0u64 {
+                            err_out = res.error
+                        } else {
+                            ok = true
+                            refresh_active_table_data(mut t)
+                            t.status_msg = if is_edit { "Row updated." } else { "Row inserted." }
+                            t.status_is_err = false
+                        }
+                    }
+                    .None => {
+                        err_out = if is_edit { "No changes detected or table lacks primary key." } else { "No values to insert." }
+                    }
+                }
+            }
+            if ok { s.row_modal.open = false } else { s.row_modal.error_msg = err_out }
+        }
+        .DeleteRow(ri) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                if t.table_data.rows.get_view(ri) is .Some(row) {
+                    match build_delete_sql(tbl.schema, tbl.name, t.structure, row.clone(), t.table_data.columns) {
+                        .Some(sql) => {
+                            let res = run_pg_sql(uri, sql)
+                            if res.error.len() > 0u64 {
+                                t.status_msg = res.error
+                                t.status_is_err = true
+                            } else {
+                                refresh_active_table_data(mut t)
+                                t.status_msg = "Deleted row."
+                                t.status_is_err = false
+                            }
+                        }
+                        .None => {
+                            t.status_msg = "Cannot delete row: no primary key found."
+                            t.status_is_err = true
+                        }
+                    }
+                }
+            }
+        }
+        .BatchDeleteRows(row_indices) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                let rows = collect_selected_rows(t, row_indices)
+                let res = batch_delete_rows(uri, tbl.schema, tbl.name, t.structure, rows, t.table_data.columns)
+                if !res.ok {
+                    t.status_msg = res.error
+                    t.status_is_err = true
+                } else {
+                    refresh_active_table_data(mut t)
+                    t.status_msg = "Deleted ${res.count} row(s)."
+                    t.status_is_err = false
+                }
+            }
+        }
+        .BatchUpdateRows { row_indices, column, new_value } => {
+            let err_out = ""
+            let ok = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                let rows = collect_selected_rows(t, row_indices)
+                let res = batch_update_column(uri, tbl.schema, tbl.name, t.structure, rows, t.table_data.columns, column, new_value)
+                if !res.ok {
+                    err_out = res.error
+                } else {
+                    ok = true
+                    refresh_active_table_data(mut t)
+                    t.status_msg = "Updated ${res.count} row(s)."
+                    t.status_is_err = false
+                }
+            }
+            if ok {
+                s.batch_edit_modal.open = false
+                s.batch_edit_modal.error_msg = ""
+            } else {
+                s.batch_edit_modal.error_msg = err_out
+            }
+        }
+        .DropTable => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                let res = run_pg_sql(uri, build_drop_sql(tbl.schema, tbl.name))
+                if res.error.len() > 0u64 {
+                    t.status_msg = res.error
+                    t.status_is_err = true
+                } else {
+                    t.tables = fetch_pg_tables(uri, t.active_schema)
+                    t.active_table = .None
+                    t.clear_selection()
+                    t.status_msg = "Dropped table ${tbl.name}."
+                    t.status_is_err = false
+                }
+            }
+        }
+        .TruncateTable => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                let res = run_pg_sql(uri, build_truncate_sql(tbl.schema, tbl.name))
+                if res.error.len() > 0u64 {
+                    t.status_msg = res.error
+                    t.status_is_err = true
+                } else {
+                    refresh_active_table_data(mut t)
+                    t.status_msg = "Truncated table ${tbl.name}."
+                    t.status_is_err = false
+                }
+            }
+        }
+        .RunTransfer => {
+            let raw_tbls = s.transfer_modal.tables_field.value.split(",")
+            let names: Vec<str> = []
+            for p in raw_tbls {
+                let tr = p.trim()
+                if tr.len() > 0u64 { names.push(tr) }
+            }
+            if names.len() == 0u64 {
+                s.transfer_modal.status_msg = "Specify at least one table name."
+                s.transfer_modal.is_err = true
+            } else {
+                let sum = run_pg_transfer(
+                    s.transfer_modal.source_field.value.trim(),
+                    s.transfer_modal.target_field.value.trim(),
+                    s.transfer_modal.schema_field.value.trim(),
+                    names,
+                    s.transfer_modal.mode,
+                    s.transfer_modal.disable_fk,
+                )
+                s.transfer_modal.status_msg = sum.message
+                s.transfer_modal.is_err = !sum.ok
+            }
+        }
+    }
+    s.is_loading = false
+    s.loading_label = ""
+}
+
+// ---------------------------------------------------------------------------
 // Message handler (pure + host capabilities)
 // ---------------------------------------------------------------------------
 
-pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, WinIcon }
 {
     match move msg {
         .Noop => ()
 
+        .ExecutePendingJob => {
+            let pending = std.mem.replace(mut s.pending_job, .None)
+            if pending is .Some(job) {
+                execute_job(mut s, move job)
+            } else {
+                s.is_loading = false
+                s.loading_label = ""
+            }
+        }
+
+        // --- Hover & Context menu ---
+        .SetHover(h) => {
+            s.hover_target = h
+        }
+        .NativeRightClick => {
+            if WinIcon.take_right_click() != 0 {
+                let rx = WinIcon.right_click_x()
+                let ry = WinIcon.right_click_y()
+                s.context_menu = ContextMenuState {
+                    open: true
+                    target: s.hover_target
+                    x: rx
+                    y: ry
+                }
+            }
+        }
+        .OpenContextMenu { target, x, y } => {
+            s.context_menu = ContextMenuState { open: true, target, x, y }
+        }
+        .CloseContextMenu => {
+            s.context_menu.open = false
+        }
+
         // --- Tab bar ---
         .NewTab => {
+            s.context_menu.open = false
             let _ = s.create_tab()
         }
         .SelectTab(idx) => {
+            s.context_menu.open = false
             s.select_tab(idx)
         }
         .CloseTab(idx) => {
+            s.context_menu.open = false
             s.close_tab(idx)
+        }
+        .CloseOtherTabs(keep_idx) => {
+            s.context_menu.open = false
+            if keep_idx < s.tabs.len() {
+                if s.tabs.get_cloned(keep_idx) is .Some(keep) {
+                    s.tabs = [move keep]
+                    s.active_tab = 0u64
+                }
+            }
         }
         .CycleTabNext => {
             if s.tabs.len() > 1u64 {
@@ -121,6 +461,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .DuplicateActiveTab => {
+            s.context_menu.open = false
             if s.tabs.get_cloned(s.active_tab) is .Some(src) {
                 let id = s.next_tab_id
                 s.next_tab_id += 1u64
@@ -131,6 +472,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .OpenRenameTab(idx) => {
+            s.context_menu.open = false
             if s.tabs.get_view(idx) is .Some(t) {
                 let tf = ui.TextField {}
                 tf.set(t.display_title())
@@ -191,13 +533,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
                 s.conn_form.ssl_mode,
                 s.conn_form.timeout_field.value,
             )
-            let res = test_pg_connection(uri)
-            s.conn_form.test_ok = .Some(res.ok)
-            s.conn_form.test_msg = if res.ok {
-                "Connected (${res.latency_ms}ms) - ${truncate_text(res.version, 44u64)}"
-            } else {
-                res.error
-            }
+            queue_job(mut s, "Testing connection", .TestConn { uri }, mut cmds)
         }
         .SaveFormConnection => {
             let uri = s.conn_form.uri_field.value.trim()
@@ -225,15 +561,25 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
                 s.conn_form.ssl_mode,
                 s.conn_form.timeout_field.value,
             )
-            connect_active_tab(
+            let label_name = if s.conn_form.name_field.value.trim().len() > 0u64 {
+                s.conn_form.name_field.value.trim()
+            } else {
+                "database"
+            }
+            queue_job(
                 mut s,
-                uri,
-                s.conn_form.name_field.value.clone(),
-                s.conn_form.tag.clone(),
-                s.conn_form.color_hex.clone(),
+                "Connecting to $label_name",
+                .Connect {
+                    uri
+                    name: s.conn_form.name_field.value.clone()
+                    tag: s.conn_form.tag.clone()
+                    color: s.conn_form.color_hex.clone()
+                },
+                mut cmds,
             )
         }
         .FillFromSaved(idx) => {
+            s.context_menu.open = false
             if s.saved_connections.get_view(idx) is .Some(c) {
                 s.conn_form.name_field.set(c.name)
                 s.conn_form.uri_field.set(c.connection_string)
@@ -242,11 +588,31 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .ConnectFromSaved(idx) => {
+            s.context_menu.open = false
             if s.saved_connections.get_cloned(idx) is .Some(c) {
-                connect_active_tab(mut s, c.connection_string, c.name, c.tag, c.color)
+                queue_job(
+                    mut s,
+                    "Connecting to ${c.name}",
+                    .Connect { uri: c.connection_string, name: c.name, tag: c.tag, color: c.color },
+                    mut cmds,
+                )
+            }
+        }
+        .ConnectSavedInNewTab(ci) => {
+            s.context_menu.open = false
+            if s.is_loading { return }
+            if s.saved_connections.get_cloned(ci) is .Some(c) {
+                let _ = s.create_tab()
+                queue_job(
+                    mut s,
+                    "Connecting to ${c.name}",
+                    .Connect { uri: c.connection_string, name: c.name, tag: c.tag, color: c.color },
+                    mut cmds,
+                )
             }
         }
         .ToggleFavoriteSaved(idx) => {
+            s.context_menu.open = false
             if s.saved_connections.get_view(idx) is .Some(c) {
                 let id = c.id.clone()
                 s.saved_connections = toggle_favorite_by_id(s.saved_connections, id)
@@ -254,6 +620,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .DeleteSaved(idx) => {
+            s.context_menu.open = false
             if s.saved_connections.get_view(idx) is .Some(c) {
                 let id = c.id.clone()
                 s.saved_connections = remove_connection_by_id(s.saved_connections, id)
@@ -261,6 +628,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .OpenEditSaved(idx) => {
+            s.context_menu.open = false
             if s.saved_connections.get_view(idx) is .Some(c) {
                 let nf = ui.TextField {}
                 nf.set(c.name)
@@ -302,6 +670,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
 
         // --- Workspace / Sidebar ---
         .DisconnectActive => {
+            s.context_menu.open = false
             let idx = s.active_tab
             update_tab_at(mut s, idx) { mut t =>
                 let id = t.id
@@ -309,30 +678,10 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .RefreshTables => {
-            let idx = s.active_tab
-            update_tab_at(mut s, idx) { mut t =>
-                let uri = active_tab_uri(t)
-                if uri.len() > 0u64 {
-                    t.tables = fetch_pg_tables(uri, t.active_schema)
-                    t.status_msg = "Refreshed ${t.tables.len()} tables."
-                    t.status_is_err = false
-                }
-            }
+            queue_job(mut s, "Refreshing tables", .RefreshTables, mut cmds)
         }
         .SelectSchema(schema) => {
-            let idx = s.active_tab
-            update_tab_at(mut s, idx) { mut t =>
-                t.active_schema = schema.clone()
-                let uri = active_tab_uri(t)
-                if uri.len() > 0u64 {
-                    t.tables = fetch_pg_tables(uri, schema)
-                    if t.tables.get_cloned(0u64) is .Some(first) {
-                        load_table_into_tab(mut t, first)
-                    } else {
-                        t.active_table = .None
-                    }
-                }
-            }
+            queue_job(mut s, "Loading schema $schema", .SelectSchema(schema), mut cmds)
         }
         .TableSearchChange(change) => {
             let idx = s.active_tab
@@ -341,6 +690,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .ClickTable(tbl_idx) => {
+            s.context_menu.open = false
             let now = std.perf.now_ns()
             let open_new = false
             let target_tbl: Option<TableInfo> = .None
@@ -353,24 +703,50 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
             if target_tbl is .Some(tbl) {
                 if open_new {
-                    open_table_in_new_tab(mut s, tbl)
+                    let tname = tbl.name.clone()
+                    queue_job(mut s, "Opening $tname in new tab", .OpenTableNewTab(move tbl), mut cmds)
                 } else {
+                    let tname = tbl.name.clone()
                     let idx = s.active_tab
                     update_tab_at(mut s, idx) { mut t =>
-                        t.last_click_table = tbl.name.clone()
+                        t.last_click_table = tname.clone()
                         t.last_click_ns = now
-                        load_table_into_tab(mut t, tbl)
+                        t.sub_tab = .Data
                     }
+                    queue_job(mut s, "Loading table $tname", .LoadTable(move tbl), mut cmds)
                 }
             }
         }
         .OpenTableNewTab(tbl_idx) => {
+            s.context_menu.open = false
             let target: Option<TableInfo> = match s.tabs.get_view(s.active_tab) {
                 .Some(t) => t.tables.get_cloned(tbl_idx)
                 .None => .None
             }
             if target is .Some(tbl) {
-                open_table_in_new_tab(mut s, tbl)
+                let tname = tbl.name.clone()
+                queue_job(mut s, "Opening $tname in new tab", .OpenTableNewTab(move tbl), mut cmds)
+            }
+        }
+        .OpenTableSubTab { tbl_idx, sub } => {
+            s.context_menu.open = false
+            let target: Option<TableInfo> = .None
+            let same_table = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                if t.tables.get_cloned(tbl_idx) is .Some(tbl) {
+                    if t.active_table is .Some(cur) && cur.name == tbl.name && cur.schema == tbl.schema {
+                        same_table = true
+                    }
+                    target = .Some(move tbl)
+                }
+            }
+            let idx = s.active_tab
+            if same_table {
+                update_tab_at(mut s, idx) { mut t => t.sub_tab = sub }
+            } else if target is .Some(tbl) {
+                let tname = tbl.name.clone()
+                update_tab_at(mut s, idx) { mut t => t.sub_tab = sub }
+                queue_job(mut s, "Loading table $tname", .LoadTable(move tbl), mut cmds)
             }
         }
         .SelectSubTab(st) => {
@@ -383,44 +759,86 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
         }
 
         // --- Query filters ---
-        .WhereChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.where_field.apply_change(change) } }
+        .ToggleWhereMode => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                t.filter_is_json = !t.filter_is_json
+                t.filter_error = ""
+                t.compiled_where_preview = ""
+                if t.filter_is_json && t.where_field.value.trim().len() == 0u64 {
+                    t.where_field.set("{}")
+                }
+            }
+        }
+        .WhereChange(change) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let _ = t.where_field.apply_change(change)
+                t.filter_error = ""
+            }
+        }
         .SelectChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.select_field.apply_change(change) } }
         .OrderChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.order_field.apply_change(change) } }
         .LimitChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.limit_field.apply_change(change) } }
         .OffsetChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.offset_field.apply_change(change) } }
         .RunFilterQuery => {
+            // Validate JSON filter synchronously so syntax errors appear immediately with no network round-trip.
+            let valid = true
             let idx = s.active_tab
-            update_tab_at(mut s, idx) { mut t => refresh_active_table_data(mut t) }
+            update_tab_at(mut s, idx) { mut t =>
+                if resolve_where_clause(mut t) is .None {
+                    valid = false
+                }
+            }
+            if valid {
+                queue_job(mut s, "Running query filter", .RunFilter, mut cmds)
+            }
         }
         .ResetFilters => {
             let idx = s.active_tab
             update_tab_at(mut s, idx) { mut t =>
-                t.where_field.set("")
+                t.where_field.set(if t.filter_is_json { "{}" } else { "" })
+                t.filter_error = ""
+                t.compiled_where_preview = ""
                 t.select_field.set("*")
                 t.order_field.set("")
                 t.limit_field.set("50")
                 t.offset_field.set("0")
-                refresh_active_table_data(mut t)
             }
+            queue_job(mut s, "Reloading table", .RunFilter, mut cmds)
         }
         .PrevPage => {
+            let valid = true
             let idx = s.active_tab
             update_tab_at(mut s, idx) { mut t =>
-                let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
-                let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
-                let next_off = if off > lim { off - lim } else { 0u64 }
-                t.offset_field.set("$next_off")
-                refresh_active_table_data(mut t)
+                if resolve_where_clause(mut t) is .None {
+                    valid = false
+                } else {
+                    let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
+                    let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
+                    let next_off = if off > lim { off - lim } else { 0u64 }
+                    t.offset_field.set("$next_off")
+                }
+            }
+            if valid {
+                queue_job(mut s, "Loading previous page", .RunFilter, mut cmds)
             }
         }
         .NextPage => {
+            let valid = true
             let idx = s.active_tab
             update_tab_at(mut s, idx) { mut t =>
-                let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
-                let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
-                let next_off = off + lim
-                t.offset_field.set("$next_off")
-                refresh_active_table_data(mut t)
+                if resolve_where_clause(mut t) is .None {
+                    valid = false
+                } else {
+                    let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
+                    let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
+                    let next_off = off + lim
+                    t.offset_field.set("$next_off")
+                }
+            }
+            if valid {
+                queue_job(mut s, "Loading next page", .RunFilter, mut cmds)
             }
         }
 
@@ -430,22 +848,33 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             update_tab_at(mut s, idx) { mut t => let _ = t.sql_field.apply_change(change) }
         }
         .RunRawSql => {
+            queue_job(mut s, "Executing SQL query", .RunRawSql, mut cmds)
+        }
+
+        // --- Row selection & CRUD ---
+        .ToggleRowSelect { row, shift } => {
+            s.context_menu.open = false
             let idx = s.active_tab
             update_tab_at(mut s, idx) { mut t =>
-                let uri = active_tab_uri(t)
-                let sql = t.sql_field.value.trim()
-                if uri.len() > 0u64 && sql.len() > 0u64 {
-                    t.sql_result = run_pg_sql(uri, sql)
+                if shift {
+                    t.select_row_range(row)
+                } else {
+                    t.toggle_row_selection(row)
                 }
             }
         }
-
-        // --- Row CRUD ---
-        .SelectRow(ri) => {
+        .ToggleSelectAllRows => {
+            s.context_menu.open = false
             let idx = s.active_tab
-            update_tab_at(mut s, idx) { mut t => t.selected_row = .Some(ri) }
+            update_tab_at(mut s, idx) { mut t => t.toggle_select_all() }
+        }
+        .ClearRowSelection => {
+            s.context_menu.open = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.clear_selection() }
         }
         .OpenInsertRow => {
+            s.context_menu.open = false
             if s.tabs.get_view(s.active_tab) is .Some(t) {
                 let cnames: Vec<str> = []
                 let ctypes: Vec<str> = []
@@ -468,6 +897,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             }
         }
         .OpenEditRow(ri) => {
+            s.context_menu.open = false
             if s.tabs.get_view(s.active_tab) is .Some(t) {
                 if t.table_data.rows.get_view(ri) is .Some(row) {
                     let cnames: Vec<str> = []
@@ -496,6 +926,37 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
                 }
             }
         }
+        .DuplicateRowInsert(ri) => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                if t.table_data.rows.get_view(ri) is .Some(row) {
+                    let cnames: Vec<str> = []
+                    let ctypes: Vec<str> = []
+                    let cpks: Vec<bool> = []
+                    let fields: Vec<ui.TextField> = []
+                    for c in t.structure {
+                        cnames.push(c.name.clone())
+                        ctypes.push(c.data_type.clone())
+                        cpks.push(c.is_primary_key)
+                        let tf = ui.TextField {}
+                        if !c.is_primary_key {
+                            if find_row_cell_by_col(c.name, t.table_data.columns, row.clone()) is .Some(val) {
+                                tf.set(val)
+                            }
+                        }
+                        fields.push(move tf)
+                    }
+                    s.row_modal = RowModalState {
+                        open: true
+                        is_edit: false
+                        col_names: move cnames
+                        col_types: move ctypes
+                        col_is_pk: move cpks
+                        fields: move fields
+                    }
+                }
+            }
+        }
         .RowModalFieldChange { idx: fi, change } => {
             let old = std.mem.take(mut s.row_modal.fields)
             let out: Vec<ui.TextField> = Vec.with_capacity<ui.TextField>(old.len())
@@ -512,117 +973,113 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             for f in s.row_modal.fields { vals.push(f.value.clone()) }
             let is_edit = s.row_modal.is_edit
             let ri = s.row_modal.row_index
-            let err_out = ""
-            let ok = false
-            let idx = s.active_tab
-            update_tab_at(mut s, idx) { mut t =>
-                let .Some(tbl) = t.active_table.clone() else { return }
-                let uri = active_tab_uri(t)
-                let sql_opt: Option<str> = if is_edit {
-                    match t.table_data.rows.get_view(ri) {
-                        .Some(old_r) => build_update_sql(tbl.schema, tbl.name, t.structure, old_r.clone(), vals, t.table_data.columns)
-                        .None => .None
-                    }
-                } else {
-                    build_insert_sql(tbl.schema, tbl.name, t.structure, vals)
-                }
-                match sql_opt {
-                    .Some(sql) => {
-                        let res = run_pg_sql(uri, sql)
-                        if res.error.len() > 0u64 {
-                            err_out = res.error
-                        } else {
-                            ok = true
-                            refresh_active_table_data(mut t)
-                            t.status_msg = if is_edit { "Row updated." } else { "Row inserted." }
-                            t.status_is_err = false
-                        }
-                    }
-                    .None => {
-                        err_out = if is_edit { "No changes detected or table lacks primary key." } else { "No values to insert." }
-                    }
-                }
-            }
-            if ok { s.row_modal.open = false } else { s.row_modal.error_msg = err_out }
+            let lbl = if is_edit { "Updating row" } else { "Inserting row" }
+            queue_job(mut s, lbl, .SaveRow { is_edit, row_index: ri, values: move vals }, mut cmds)
         }
         .CancelRowModal => { s.row_modal.open = false }
 
+        // --- Batch Edit Modal ---
+        .OpenBatchEditModal => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.selected_rows.len() > 0u64 && t.structure.len() > 0u64 {
+                let default_col: u64 = 0u64
+                for i in 0u64..t.structure.len() {
+                    if t.structure.get_view(i) is .Some(c) && !c.is_primary_key {
+                        default_col = i
+                        break
+                    }
+                }
+                s.batch_edit_modal = BatchEditModalState {
+                    open: true
+                    col_idx: default_col
+                    value_field: ui.TextField {}
+                    error_msg: ""
+                }
+            }
+        }
+        .BatchEditPickCol(ci) => {
+            s.batch_edit_modal.col_idx = ci
+        }
+        .BatchEditValueChange(change) => {
+            let _ = s.batch_edit_modal.value_field.apply_change(change)
+        }
+        .SaveBatchEdit => {
+            let col_name_opt: Option<str> = .None
+            let row_indices: Vec<u64> = []
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                if t.structure.get_view(s.batch_edit_modal.col_idx) is .Some(c) {
+                    col_name_opt = .Some(c.name.clone())
+                }
+                row_indices = t.selected_rows.clone()
+            }
+            if col_name_opt is .Some(column) && row_indices.len() > 0u64 {
+                let new_val = s.batch_edit_modal.value_field.value.clone()
+                queue_job(
+                    mut s,
+                    "Updating ${row_indices.len()} row(s)",
+                    .BatchUpdateRows { row_indices: move row_indices, column, new_value: new_val },
+                    mut cmds,
+                )
+            }
+        }
+        .CancelBatchEdit => {
+            s.batch_edit_modal.open = false
+        }
+
         // --- Confirm Modal ---
         .OpenConfirmDropTable => {
+            s.context_menu.open = false
             if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
                 s.confirm_modal = ConfirmModalState { open: true, kind: .DropTable, target_name: "${tbl.schema}.${tbl.name}" }
             }
         }
         .OpenConfirmTruncateTable => {
+            s.context_menu.open = false
             if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
                 s.confirm_modal = ConfirmModalState { open: true, kind: .TruncateTable, target_name: "${tbl.schema}.${tbl.name}" }
             }
         }
         .OpenConfirmDeleteRow(ri) => {
+            s.context_menu.open = false
             if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
                 s.confirm_modal = ConfirmModalState { open: true, kind: .DeleteRow, target_name: "${tbl.schema}.${tbl.name}", row_index: ri }
+            }
+        }
+        .OpenConfirmBatchDelete => {
+            s.context_menu.open = false
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) && t.selected_rows.len() > 0u64 {
+                s.confirm_modal = ConfirmModalState {
+                    open: true
+                    kind: .BatchDeleteRows
+                    target_name: "${t.selected_rows.len()} row(s) in ${tbl.schema}.${tbl.name}"
+                }
             }
         }
         .ExecuteConfirmModal => {
             let kind = s.confirm_modal.kind
             let ri = s.confirm_modal.row_index
-            let idx = s.active_tab
-            update_tab_at(mut s, idx) { mut t =>
-                let .Some(tbl) = t.active_table.clone() else { return }
-                let uri = active_tab_uri(t)
-                match kind {
-                    .DropTable => {
-                        let res = run_pg_sql(uri, build_drop_sql(tbl.schema, tbl.name))
-                        if res.error.len() > 0u64 {
-                            t.status_msg = res.error
-                            t.status_is_err = true
-                        } else {
-                            t.tables = fetch_pg_tables(uri, t.active_schema)
-                            t.active_table = .None
-                            t.status_msg = "Dropped table ${tbl.name}."
-                            t.status_is_err = false
-                        }
+            s.confirm_modal.open = false
+            match kind {
+                .DropTable => queue_job(mut s, "Dropping table", .DropTable, mut cmds)
+                .TruncateTable => queue_job(mut s, "Truncating table", .TruncateTable, mut cmds)
+                .DeleteRow => queue_job(mut s, "Deleting row", .DeleteRow(ri), mut cmds)
+                .BatchDeleteRows => {
+                    let indices: Vec<u64> = match s.tabs.get_view(s.active_tab) {
+                        .Some(t) => t.selected_rows.clone()
+                        .None => []
                     }
-                    .TruncateTable => {
-                        let res = run_pg_sql(uri, build_truncate_sql(tbl.schema, tbl.name))
-                        if res.error.len() > 0u64 {
-                            t.status_msg = res.error
-                            t.status_is_err = true
-                        } else {
-                            refresh_active_table_data(mut t)
-                            t.status_msg = "Truncated table ${tbl.name}."
-                            t.status_is_err = false
-                        }
-                    }
-                    .DeleteRow => {
-                        if t.table_data.rows.get_view(ri) is .Some(row) {
-                            match build_delete_sql(tbl.schema, tbl.name, t.structure, row.clone(), t.table_data.columns) {
-                                .Some(sql) => {
-                                    let res = run_pg_sql(uri, sql)
-                                    if res.error.len() > 0u64 {
-                                        t.status_msg = res.error
-                                        t.status_is_err = true
-                                    } else {
-                                        refresh_active_table_data(mut t)
-                                        t.status_msg = "Deleted row."
-                                        t.status_is_err = false
-                                    }
-                                }
-                                .None => {
-                                    t.status_msg = "Cannot delete row: no primary key found."
-                                    t.status_is_err = true
-                                }
-                            }
-                        }
+                    if indices.len() > 0u64 {
+                        let cnt = indices.len()
+                        queue_job(mut s, "Deleting $cnt row(s)", .BatchDeleteRows(move indices), mut cmds)
                     }
                 }
             }
-            s.confirm_modal.open = false
         }
         .CancelConfirmModal => { s.confirm_modal.open = false }
 
         // --- Transfer Modal ---
         .OpenTransferModal => {
+            s.context_menu.open = false
             let sf = ui.TextField {}
             if s.tabs.get_view(s.active_tab) is .Some(t) {
                 sf.set(active_tab_uri(t))
@@ -655,27 +1112,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
             if s.saved_connections.get_view(i) is .Some(c) { s.transfer_modal.target_field.set(c.connection_string) }
         }
         .ExecuteTransfer => {
-            let raw_tbls = s.transfer_modal.tables_field.value.split(",")
-            let names: Vec<str> = []
-            for p in raw_tbls {
-                let tr = p.trim()
-                if tr.len() > 0u64 { names.push(tr) }
-            }
-            if names.len() == 0u64 {
-                s.transfer_modal.status_msg = "Specify at least one table name."
-                s.transfer_modal.is_err = true
-                return
-            }
-            let sum = run_pg_transfer(
-                s.transfer_modal.source_field.value.trim(),
-                s.transfer_modal.target_field.value.trim(),
-                s.transfer_modal.schema_field.value.trim(),
-                names,
-                s.transfer_modal.mode,
-                s.transfer_modal.disable_fk,
-            )
-            s.transfer_modal.status_msg = sum.message
-            s.transfer_modal.is_err = !sum.ok
+            queue_job(mut s, "Transferring tables", .RunTransfer, mut cmds)
         }
     }
 }
@@ -688,13 +1125,13 @@ priv fn connect_active_tab(mut s: AppState, uri: str, name: str, tag: str, color
         s.conn_form.conn_error = "Please enter a connection URI."
         return
     }
-    let meta = connect_pg_meta(clean_uri)
-    if !meta.ok {
-        s.conn_form.conn_error = meta.error
+    let boot = connect_and_bootstrap(clean_uri)
+    if !boot.meta.ok {
+        s.conn_form.conn_error = boot.meta.error
         return
     }
     s.conn_form.conn_error = ""
-    let final_name = if name.trim().len() > 0u64 { name.trim() } else { meta.database.clone() }
+    let final_name = if name.trim().len() > 0u64 { name.trim() } else { boot.meta.database.clone() }
     let final_tag = if tag.len() > 0u64 { tag.clone() } else { "development" }
     let final_color = if color.len() > 0u64 { color.clone() } else { tag_default_hex(final_tag) }
     let saved_conn = SavedConnection {
@@ -709,24 +1146,34 @@ priv fn connect_active_tab(mut s: AppState, uri: str, name: str, tag: str, color
     s.saved_connections = upsert_connection(s.saved_connections, saved_conn)
     let _ = write_connections(s.saved_connections)
 
-    let first_schema = meta.schemas.get_cloned(0u64) ?? "public"
-    let tables = fetch_pg_tables(clean_uri, first_schema)
     let idx = s.active_tab
-    update_tab_at(mut s, idx) { mut t =>
-        t.is_connected = true
-        t.active_conn = .Some(saved_conn.clone())
-        t.server_version = meta.version.clone()
-        t.latency_ms = meta.latency_ms
-        t.conn_error = ""
-        t.active_database = meta.database.clone()
-        t.active_schema = first_schema.clone()
-        t.schemas = meta.schemas.clone()
-        t.databases = meta.databases.clone()
-        t.tables = tables.clone()
-        if t.tables.get_cloned(0u64) is .Some(first_tbl) {
-            load_table_into_tab(mut t, first_tbl)
+    let old_tabs = std.mem.take(mut s.tabs)
+    let new_tabs: Vec<TabSession> = Vec.with_capacity<TabSession>(old_tabs.len())
+    let ti: u64 = 0u64
+    let boot_tables = move boot.tables
+    let boot_first_tbl = boot.first_table
+    let boot_first_bundle = move boot.first_bundle
+    for t in move old_tabs {
+        if ti == idx {
+            t.is_connected = true
+            t.active_conn = .Some(saved_conn.clone())
+            t.server_version = boot.meta.version.clone()
+            t.latency_ms = boot.meta.latency_ms
+            t.conn_error = ""
+            t.active_database = boot.meta.database.clone()
+            t.active_schema = boot.first_schema.clone()
+            t.schemas = boot.meta.schemas.clone()
+            t.databases = boot.meta.databases.clone()
+            t.tables = boot_tables.clone()
+            if boot_first_tbl is .Some(first_tbl) {
+                t.sub_tab = .Data
+                apply_table_bundle(mut t, first_tbl, boot_first_bundle.clone(), true)
+            }
         }
+        new_tabs.push(move t)
+        ti += 1u64
     }
+    s.tabs = move new_tabs
 }
 
 pub fn open_table_in_new_tab(mut s: AppState, tbl: TableInfo)
@@ -734,6 +1181,8 @@ pub fn open_table_in_new_tab(mut s: AppState, tbl: TableInfo)
 {
     let .Some(cur) = s.tabs.get_view(s.active_tab) else { return }
     if !cur.is_connected { return }
+    let uri = active_tab_uri(cur)
+    if uri.len() == 0u64 { return }
     let new_id = s.next_tab_id
     s.next_tab_id += 1u64
     let nt = TabSession.new(new_id)
@@ -746,7 +1195,9 @@ pub fn open_table_in_new_tab(mut s: AppState, tbl: TableInfo)
     nt.schemas = cur.schemas.clone()
     nt.databases = cur.databases.clone()
     nt.tables = cur.tables.clone()
-    load_table_into_tab(mut nt, tbl)
+    let bundle = fetch_table_bundle(uri, tbl.schema, tbl.name, QueryFilter {})
+    nt.sub_tab = .Data
+    apply_table_bundle(mut nt, tbl, move bundle, true)
     s.tabs.push(move nt)
     s.active_tab = s.tabs.len() - 1u64
 }
@@ -765,19 +1216,12 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("usage: SQLCompass-blood.exe --test-pg <postgresql-uri>")
                     return 2u8
                 }
-                let tr = test_pg_connection(uri)
-                if !tr.ok {
-                    std.sys.Stdio.eprintln("FAIL: ${tr.error} (${tr.latency_ms}ms)")
+                let boot = connect_and_bootstrap(uri)
+                if !boot.meta.ok {
+                    std.sys.Stdio.eprintln("FAIL: ${boot.meta.error}")
                     return 1u8
                 }
-                let meta = connect_pg_meta(uri)
-                if !meta.ok {
-                    std.sys.Stdio.eprintln("META FAIL: ${meta.error}")
-                    return 1u8
-                }
-                let first_sch = meta.schemas.get_cloned(0u64) ?? "public"
-                let tbls = fetch_pg_tables(uri, first_sch)
-                let msg = "OK: db=${meta.database} latency=${meta.latency_ms}ms schemas=${meta.schemas.len()} dbs=${meta.databases.len()} tables(${first_sch})=${tbls.len()}\nversion=${meta.version}\n"
+                let msg = "OK: db=${boot.meta.database} latency=${boot.meta.latency_ms}ms schemas=${boot.meta.schemas.len()} dbs=${boot.meta.databases.len()} tables(${boot.first_schema})=${boot.tables.len()}\nversion=${boot.meta.version}\n"
                 let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { e => { std.sys.Stdio.eprintln("write failed: $e"); false } }
                 return 0u8
             }

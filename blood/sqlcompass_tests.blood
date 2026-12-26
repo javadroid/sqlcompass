@@ -178,3 +178,71 @@ test "sanitize_pg_uri strips unsupported Neon and Prisma params and maps verify-
     let only_cb = "postgresql://u:p@db.example.com/app?channel_binding=require"
     assert sanitize_pg_uri(only_cb) == "postgresql://u:p@db.example.com/app"
 }
+
+test "compile_json_where translates MongoDB-style filters to PostgreSQL SQL" {
+    assert compile_json_where("")? == ""
+    assert compile_json_where("  { }  ")? == ""
+    assert compile_json_where("{\"status\": \"active\", \"age\": {\"$$gte\": 18, \"$$lt\": 65}}")? == "\"status\" = 'active' AND \"age\" >= 18 AND \"age\" < 65"
+    assert compile_json_where("{\"deleted_at\": null, \"note\": {\"$$ne\": null}}")? == "\"deleted_at\" IS NULL AND \"note\" IS NOT NULL"
+    assert compile_json_where("{\"name\": {\"$$ilike\": \"%ada%\"}}")? == "\"name\" ILIKE '%ada%'"
+    assert compile_json_where("{\"id\": {\"$$in\": [1, 2, 3]}}")? == "\"id\" IN (1, 2, 3)"
+    assert compile_json_where("{\"id\": {\"$$in\": []}}")? == "FALSE"
+    assert compile_json_where("{\"id\": {\"$$nin\": []}}")? == "TRUE"
+    assert compile_json_where("{\"$$or\": [{\"role\": \"admin\"}, {\"active\": true}]}")? == "((\"role\" = 'admin') OR (\"active\" = TRUE))"
+    assert compile_json_where("{\"$$not\": {\"banned\": true}}")? == "(NOT (\"banned\" = TRUE))"
+    assert compile_json_where("{\"$$and\": [{\"a\": 1}, {\"b\": {\"$$ne\": \"x'y\"}}]}")? == "((\"a\" = 1) AND (\"b\" <> 'x''y'))"
+
+    let bad = try { let _ = compile_json_where("not json")?; false } catch { JsonFilterError { .. } => true }
+    assert bad
+    let arr = try { let _ = compile_json_where("[1, 2]")?; false } catch { JsonFilterError { .. } => true }
+    assert arr
+    let bad_op = try { let _ = compile_json_where("{\"id\": {\"$$bogus\": 1}}")?; false } catch { JsonFilterError { .. } => true }
+    assert bad_op
+}
+
+test "multi-row selection toggle, shift-range, select-all, and clear" {
+    let tab = TabSession.new(1u64)
+    tab.table_data = QueryResult { row_count: 5u64 }
+
+    tab.toggle_row_selection(1u64)
+    assert tab.is_row_selected(1u64)
+    assert tab.selected_rows.len() == 1u64
+
+    tab.select_row_range(3u64)
+    assert tab.selected_rows.len() == 3u64
+    assert tab.is_row_selected(1u64)
+    assert tab.is_row_selected(2u64)
+    assert tab.is_row_selected(3u64)
+
+    tab.toggle_row_selection(2u64)
+    assert !tab.is_row_selected(2u64)
+    assert tab.selected_rows.len() == 2u64
+
+    tab.toggle_select_all()
+    assert tab.selected_rows.len() == 5u64
+    tab.toggle_select_all()
+    assert tab.selected_rows.len() == 0u64
+
+    tab.toggle_row_selection(0u64)
+    tab.clear_selection()
+    assert tab.selected_rows.len() == 0u64
+}
+
+test "context menu state opens, renders, and closes cleanly" {
+    let s = AppState.new([])
+    assert !s.context_menu.open
+    s.context_menu = ContextMenuState { open: true, target: .Tab(0u64), x: 120.0, y: 40.0 }
+    let w = ui.Scene.open<Msg>(512u64, 1360.0, 860.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let close_other_or_close = ui.key("app_root").child("ctx_backdrop").child("ctx_menu").child("cm_tc")
+    let _ = w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw) { mut st, move msg, move cmds =>
+        match move msg {
+            .CloseContextMenu => { st.context_menu.open = false }
+            _ => ()
+        }
+        move cmds
+    }
+    assert !s.context_menu.open
+    let _ = close_other_or_close
+}

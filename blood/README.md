@@ -14,8 +14,12 @@ A full native Windows desktop rebuild of **SQLCompass** written in [Blood](https
 - **Multi-Database Tabs**: Open multiple independent tabs across different databases with colored status dots, environment pills, rename, duplicate, close, and keyboard shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`).
 - **Double-Click Table to Open in New Tab**: Single-click selects a table in the active tab; double-clicking a table (or clicking its `+` button) opens it in a new tab connected to the same database.
 - **Workspace Views**: **Data** (`Table`, `JSON`, `Cards`), **Structure**, **Indexes**, **Foreign Keys**, and **SQL Console**.
-- **Query Bar & Pagination**: `WHERE`, `SELECT`, `ORDER BY`, `LIMIT`, `OFFSET`, `Find`, `Reset`, `Prev`/`Next`.
-- **CRUD & Dump/Sync**: Insert Row, Edit Row, Delete Row, Truncate/Drop Table (with confirmation modals), and cross-database **Dump & Sync** transfer modal (Append, Full Replace, Sync, optional FK bypass).
+- **MongoDB-Style JSON WHERE Filter**: Filter rows with JSON objects by default (e.g. `{"status": "active", "age": {"$gte": 18}}`, `$ne`, `$in`, `$nin`, `$like`, `$ilike`, `$regex`, `$is_null`, `$exists`, `$and`, `$or`, `$not`), with inline validation errors, compiled SQL preview, and a one-click **Switch to SQL / JSON** toggle.
+- **Multi-Row Selection & Bulk Actions**: Checkboxes across Table/JSON/Cards views, **Shift+Click** range selection, select-all/clear, **Batch Edit Column**, and **Delete Selected** over a single DB connection.
+- **Right-Click Context Menus**: Native Win32 right-click menus on tabs, sidebar tables, data rows, and saved connection cards (dismiss via click outside or `Esc`).
+- **Single-Connection Batching & Loading Feedback**: Connecting, switching schemas, loading tables, and bulk operations each reuse a single `pg.Conn`; a top **Loading** banner and status bar indicator paint immediately before queries run (with Connect/Test buttons disabled while busy).
+- **Query Bar & Pagination**: `FILTER (JSON)` / `WHERE (SQL)`, `SELECT`, `ORDER BY`, `LIMIT`, `OFFSET`, `Find`, `Reset`, `Prev`/`Next`.
+- **CRUD & Dump/Sync**: Insert Row, Edit Row, Duplicate Row, Delete Row, Batch Edit/Delete, Truncate/Drop Table (with confirmation modals), and cross-database **Dump & Sync** transfer modal (Append, Full Replace, Sync, optional FK bypass).
 
 ## Prerequisites (Windows x64)
 
@@ -63,7 +67,9 @@ powershell -ExecutionPolicy Bypass -File ..\scripts\embed-win-icon.ps1 -ExePath 
 | `theme.blood` | LeafyGreen dark palette, badge colors, env tag helpers, UI styles |
 | `models.blood` | JSON/DB/UI structs, tab lifecycle, `Msg` enum |
 | `store.blood` | Saved connections JSON persistence, dedupe, search & sort |
-| `pg_client.blood` | Pure SQL builders, JSON formatting, live `pkg/pg` operations & transfer |
+| `pg_client.blood` | Pure SQL builders, JSON formatting, single-connection batched `pkg/pg` ops & transfer |
+| `json_filter.blood` | MongoDB-style JSON WHERE filter compiler for PostgreSQL |
+| `win_icon.c` / `win_icon.blood` | Win32 taskbar/titlebar icon & `WM_RBUTTONUP` right-click hook |
 | `ui_chrome.blood` | Title bar, multi-DB tab bar, bottom status bar |
 | `ui_connection.blood` | Side-by-side Connect / Saved Connections screen |
 | `ui_workspace.blood` | Sidebar, Table/JSON/Cards/Structure/Indexes/FKs/SQL Console & modals |

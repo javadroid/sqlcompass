@@ -122,6 +122,9 @@ pub struct TabSession {
     pub foreign_keys: Vec<ForeignKeyInfo> = []
 
     pub where_field: ui.TextField = ui.TextField {}
+    pub filter_is_json: bool = true
+    pub filter_error: str = ""
+    pub compiled_where_preview: str = ""
     pub select_field: ui.TextField = ui.TextField {}
     pub order_field: ui.TextField = ui.TextField {}
     pub limit_field: ui.TextField = ui.TextField {}
@@ -130,7 +133,8 @@ pub struct TabSession {
     pub sql_field: ui.TextField = ui.TextField {}
     pub sql_result: QueryResult = QueryResult {}
 
-    pub selected_row: Option<u64> = .None
+    pub selected_rows: Vec<u64> = []
+    pub last_selected_row: Option<u64> = .None
     pub last_click_table: str = ""
     pub last_click_ns: u64 = 0u64
     pub status_msg: str = ""
@@ -138,6 +142,8 @@ pub struct TabSession {
 }
 
 pub fn TabSession.new(id: u64) -> TabSession {
+    let where_f = ui.TextField {}
+    where_f.set("{}")
     let select_f = ui.TextField {}
     select_f.set("*")
     let limit_f = ui.TextField {}
@@ -148,11 +154,70 @@ pub fn TabSession.new(id: u64) -> TabSession {
     sql_f.set("SELECT version();")
     TabSession {
         id
+        where_field: where_f
         select_field: select_f
         limit_field: limit_f
         offset_field: offset_f
         sql_field: sql_f
     }
+}
+
+pub fn TabSession.is_row_selected(t: TabSession, row: u64) -> bool {
+    for r in t.selected_rows {
+        if r == row { return true }
+    }
+    false
+}
+
+pub fn TabSession.toggle_row_selection(mut t: TabSession, row: u64) {
+    let found = false
+    let next: Vec<u64> = []
+    for r in t.selected_rows {
+        if r == row {
+            found = true
+        } else {
+            next.push(r)
+        }
+    }
+    if !found {
+        next.push(row)
+    }
+    t.selected_rows = move next
+    t.last_selected_row = .Some(row)
+}
+
+pub fn TabSession.select_row_range(mut t: TabSession, row: u64) {
+    let anchor = t.last_selected_row ?? row
+    let lo = if anchor < row { anchor } else { row }
+    let hi = if anchor > row { anchor } else { row }
+    for idx in lo..=hi {
+        if !t.is_row_selected(idx) {
+            t.selected_rows.push(idx)
+        }
+    }
+    t.last_selected_row = .Some(row)
+}
+
+pub fn TabSession.toggle_select_all(mut t: TabSession) {
+    let total = t.table_data.row_count
+    if total == 0u64 {
+        t.selected_rows = []
+        return
+    }
+    if t.selected_rows.len() >= total {
+        t.selected_rows = []
+    } else {
+        let all: Vec<u64> = Vec.with_capacity<u64>(total)
+        for i in 0u64..total {
+            all.push(i)
+        }
+        t.selected_rows = move all
+    }
+}
+
+pub fn TabSession.clear_selection(mut t: TabSession) {
+    t.selected_rows = []
+    t.last_selected_row = .None
 }
 
 pub fn TabSession.display_title(t: TabSession) -> str {
@@ -224,6 +289,49 @@ pub enum ConfirmKind {
     DropTable
     TruncateTable
     DeleteRow
+    BatchDeleteRows
+}
+
+pub struct BatchEditModalState {
+    pub open: bool = false
+    pub col_idx: u64 = 0u64
+    pub value_field: ui.TextField = ui.TextField {}
+    pub error_msg: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum HoverTarget {
+    None
+    Tab(u64)
+    SidebarTable(u64)
+    DataRow(u64)
+    SavedConn(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContextMenuState {
+    pub open: bool = false
+    pub target: HoverTarget = .None
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub enum PendingJob {
+    TestConn { uri: str }
+    Connect { uri: str, name: str, tag: str, color: str }
+    RefreshTables
+    SelectSchema(str)
+    LoadTable(TableInfo)
+    OpenTableNewTab(TableInfo)
+    RunFilter
+    RunRawSql
+    SaveRow { is_edit: bool, row_index: u64, values: Vec<str> }
+    DeleteRow(u64)
+    BatchDeleteRows(Vec<u64>)
+    BatchUpdateRows { row_indices: Vec<u64>, column: str, new_value: str }
+    DropTable
+    TruncateTable
+    RunTransfer
 }
 
 pub struct ConfirmModalState {
@@ -267,9 +375,15 @@ pub struct AppState {
     pub conn_form: ConnectionFormState = ConnectionFormState.new()
     pub edit_conn_modal: EditConnModal = EditConnModal {}
     pub row_modal: RowModalState = RowModalState {}
+    pub batch_edit_modal: BatchEditModalState = BatchEditModalState {}
     pub confirm_modal: ConfirmModalState = ConfirmModalState {}
     pub rename_tab_modal: RenameTabModal = RenameTabModal {}
     pub transfer_modal: TransferModalState = TransferModalState.new()
+    pub is_loading: bool = false
+    pub loading_label: str = ""
+    pub pending_job: Option<PendingJob> = .None
+    pub hover_target: HoverTarget = .None
+    pub context_menu: ContextMenuState = ContextMenuState {}
 }
 
 pub fn AppState.new(move saved: Vec<SavedConnection>) -> AppState {
@@ -326,10 +440,17 @@ pub fn AppState.close_tab(mut s: AppState, idx: u64) {
 // Messages emitted by UI controls
 pub enum Msg {
     Noop
+    ExecutePendingJob
+    // Hover & context menu
+    SetHover(HoverTarget)
+    NativeRightClick
+    OpenContextMenu { target: HoverTarget, x: f32, y: f32 }
+    CloseContextMenu
     // Tab bar
     NewTab
     SelectTab(u64)
     CloseTab(u64)
+    CloseOtherTabs(u64)
     DuplicateActiveTab
     OpenRenameTab(u64)
     RenameTabFieldChange(ui.FieldChange)
@@ -352,6 +473,7 @@ pub enum Msg {
     ConnectFromForm
     FillFromSaved(u64)
     ConnectFromSaved(u64)
+    ConnectSavedInNewTab(u64)
     ToggleFavoriteSaved(u64)
     DeleteSaved(u64)
     OpenEditSaved(u64)
@@ -369,9 +491,11 @@ pub enum Msg {
     TableSearchChange(ui.FieldChange)
     ClickTable(u64)
     OpenTableNewTab(u64)
+    OpenTableSubTab { tbl_idx: u64, sub: WorkspaceSubTab }
     SelectSubTab(WorkspaceSubTab)
     SelectViewMode(DataViewMode)
     // Query filters
+    ToggleWhereMode
     WhereChange(ui.FieldChange)
     SelectChange(ui.FieldChange)
     OrderChange(ui.FieldChange)
@@ -385,16 +509,26 @@ pub enum Msg {
     SqlChange(ui.FieldChange)
     RunRawSql
     // Row selection & CRUD
-    SelectRow(u64)
+    ToggleRowSelect { row: u64, shift: bool }
+    ToggleSelectAllRows
+    ClearRowSelection
     OpenInsertRow
     OpenEditRow(u64)
+    DuplicateRowInsert(u64)
     RowModalFieldChange { idx: u64, change: ui.FieldChange }
     SaveRowModal
     CancelRowModal
+    // Batch edit modal
+    OpenBatchEditModal
+    BatchEditPickCol(u64)
+    BatchEditValueChange(ui.FieldChange)
+    SaveBatchEdit
+    CancelBatchEdit
     // Confirm modal
     OpenConfirmDropTable
     OpenConfirmTruncateTable
     OpenConfirmDeleteRow(u64)
+    OpenConfirmBatchDelete
     ExecuteConfirmModal
     CancelConfirmModal
     // Transfer modal

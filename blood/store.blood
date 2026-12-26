@@ -1,0 +1,167 @@
+/// Persistent JSON storage for saved database connections (~/.sqlcompass/sqlcompass_connections.json).
+namespace sqlcompass
+
+pub fn connections_file_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "."
+    let dir = std.path.join(home, ".sqlcompass")
+    std.path.join(dir, "sqlcompass_connections.json")
+}
+
+pub fn connections_dir_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".sqlcompass")
+}
+
+pub fn load_connections_from(path: str) -> Vec<SavedConnection> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return []
+    }
+    let list: Vec<SavedConnection> = try { std.json.decode<Vec<SavedConnection>>(raw)? } catch {
+        std.json.Bad { .. } => return []
+    }
+    dedupe_connections(move list)
+}
+
+pub fn load_connections() -> Vec<SavedConnection> needs { std.sys.Fs, std.sys.Env } {
+    load_connections_from(connections_file_path())
+}
+
+pub fn write_connections_to(dir: str, path: str, list: Vec<SavedConnection>) -> bool needs { std.sys.Fs } {
+    let dir_ok = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !dir_ok { return false }
+    let json = std.json.encode<Vec<SavedConnection>>(list)
+    try { std.sys.write_text(path, json)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_connections(list: Vec<SavedConnection>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    write_connections_to(connections_dir_path(), connections_file_path(), list)
+}
+
+pub fn dedupe_connections(move list: Vec<SavedConnection>) -> Vec<SavedConnection> {
+    let out: Vec<SavedConnection> = []
+    let seen: Set<str> = Set.new<str>()
+    for item in move list {
+        let uri_norm = std.text.lower(item.connection_string.trim())
+        if uri_norm.len() == 0u64 { continue }
+        if !seen.contains(uri_norm) {
+            let _ = seen.insert(uri_norm)
+            out.push(move item)
+        }
+    }
+    out
+}
+
+pub fn upsert_connection(list: Vec<SavedConnection>, conn: SavedConnection) -> Vec<SavedConnection> {
+    let uri_norm = std.text.lower(conn.connection_string.trim())
+    let found_id = ""
+    let found_fav = conn.is_favorite
+    let found_idx: Option<u64> = .None
+    for i in 0u64..list.len() {
+        if list.get_view(i) is .Some(c) {
+            let c_norm = std.text.lower(c.connection_string.trim())
+            if (conn.id.len() > 0u64 && c.id == conn.id) || (uri_norm.len() > 0u64 && c_norm == uri_norm) {
+                found_idx = .Some(i)
+                found_id = c.id.clone()
+                if !conn.is_favorite { found_fav = c.is_favorite }
+                break
+            }
+        }
+    }
+    let updated = conn.clone()
+    if found_id.len() > 0u64 {
+        updated.id = found_id
+    }
+    if updated.id.len() == 0u64 {
+        updated.id = "conn_${std.perf.now_ns()}"
+    }
+    if updated.color.len() == 0u64 {
+        updated.color = tag_default_hex(updated.tag)
+    }
+    if updated.db_type.len() == 0u64 {
+        updated.db_type = "postgresql"
+    }
+    if found_idx is .Some(_) {
+        updated.is_favorite = found_fav || conn.is_favorite
+    }
+    let out: Vec<SavedConnection> = Vec.with_capacity<SavedConnection>(list.len() + 1u64)
+    out.push(move updated)
+    for i in 0u64..list.len() {
+        if found_idx is .Some(skip) && i == skip { continue }
+        if list.get_cloned(i) is .Some(item) {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+pub fn replace_connection_by_id(list: Vec<SavedConnection>, conn: SavedConnection) -> Vec<SavedConnection> {
+    let out: Vec<SavedConnection> = Vec.with_capacity<SavedConnection>(list.len())
+    let replaced = false
+    for i in 0u64..list.len() {
+        if list.get_cloned(i) is .Some(item) {
+            if item.id == conn.id {
+                out.push(conn.clone())
+                replaced = true
+            } else {
+                out.push(move item)
+            }
+        }
+    }
+    if !replaced {
+        out.push(conn.clone())
+    }
+    out
+}
+
+pub fn remove_connection_by_id(list: Vec<SavedConnection>, id: str) -> Vec<SavedConnection> {
+    let out: Vec<SavedConnection> = []
+    for i in 0u64..list.len() {
+        if list.get_cloned(i) is .Some(item) {
+            if item.id != id {
+                out.push(move item)
+            }
+        }
+    }
+    out
+}
+
+pub fn toggle_favorite_by_id(list: Vec<SavedConnection>, id: str) -> Vec<SavedConnection> {
+    let out: Vec<SavedConnection> = Vec.with_capacity<SavedConnection>(list.len())
+    for i in 0u64..list.len() {
+        if list.get_cloned(i) is .Some(item) {
+            if item.id == id {
+                item.is_favorite = !item.is_favorite
+            }
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Returns indices into `list` matching `query` and `filter_tag`, with favorites pinned first.
+pub fn filter_connection_indices(list: Vec<SavedConnection>, query: str, filter_tag: str) -> Vec<u64> {
+    let q = std.text.lower(query.trim())
+    let f = std.text.lower(filter_tag.trim())
+    let favs: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0u64..list.len() {
+        let .Some(c) = list.get_view(i) else { continue }
+        let matches_q = q.len() == 0u64
+            || std.text.lower(c.name).contains(q)
+            || std.text.lower(c.connection_string).contains(q)
+            || std.text.lower(c.tag).contains(q)
+            || std.text.lower(c.db_type).contains(q)
+        if !matches_q { continue }
+        let matches_tag = f == "all" || f.len() == 0u64
+            || (f == "favorites" && c.is_favorite)
+            || std.text.lower(c.tag) == f
+        if !matches_tag { continue }
+        if c.is_favorite { favs.push(i) } else { rest.push(i) }
+    }
+    for idx in rest {
+        favs.push(idx)
+    }
+    favs
+}

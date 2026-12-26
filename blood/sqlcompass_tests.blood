@@ -1,0 +1,140 @@
+/// Unit tests for SQLCompass storage, SQL builders, multi-DB tab state, and headless UI.
+namespace sqlcompass
+
+test "quote_ident and quote_literal escape embedded quotes" {
+    assert quote_ident("users") == "\"users\""
+    assert quote_ident("a\"b") == "\"a\"\"b\""
+    assert quote_literal("O'Brien") == "'O''Brien'"
+}
+
+test "parse_pg_array_text parses enum arrays" {
+    let vals = parse_pg_array_text("{active,pending,\"in review\",NULL}")
+    assert vals.len() == 3u64
+    assert vals[0] == "active"
+    assert vals[1] == "pending"
+    assert vals[2] == "in review"
+}
+
+test "build_table_data_sql clamps limit and includes clauses" {
+    let f = QueryFilter {
+        where_clause: "status = 'active'"
+        select_clause: "id, name"
+        order_by: "id DESC"
+        limit: 5000u64
+        offset: 20u64
+    }
+    let sql = build_table_data_sql("public", "users", f)
+    assert sql == "SELECT id, name FROM \"public\".\"users\" WHERE status = 'active' ORDER BY id DESC LIMIT 1000 OFFSET 20;"
+}
+
+test "build_insert_sql, build_update_sql, and build_delete_sql" {
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "id", data_type: "integer", is_primary_key: true }
+        ColumnInfo { name: "name", data_type: "text" }
+        ColumnInfo { name: "active", data_type: "boolean" }
+    ]
+    let ins = build_insert_sql("public", "users", cols, ["", "Ada", "true"])
+    assert ins is .Some(s) && s.contains("INSERT INTO \"public\".\"users\"")
+
+    let old_row: Vec<Option<str>> = [.Some("1"), .Some("Ada"), .Some("true")]
+    let rcols: Vec<str> = ["id", "name", "active"]
+    let upd = build_update_sql("public", "users", cols, old_row, ["1", "Grace", "true"], rcols)
+    assert upd is .Some(u) && u == "UPDATE \"public\".\"users\" SET \"name\" = 'Grace' WHERE \"id\" = '1';"
+
+    let del = build_delete_sql("public", "users", cols, old_row, rcols)
+    assert del is .Some(d) && d == "DELETE FROM \"public\".\"users\" WHERE \"id\" = '1';"
+}
+
+test "format_row_json handles escaping and nulls" {
+    let cols: Vec<str> = ["name", "note"]
+    let row: Vec<Option<str>> = [.Some("a\"b"), .None]
+    let j = format_row_json(cols, row)
+    assert j.contains("\"name\": \"a\\\"b\"")
+    assert j.contains("\"note\": null")
+}
+
+test "store deduplicates, preserves favorite, and persists in MemFs" {
+    provide { std.sys.MemFs } {
+        let c1 = SavedConnection {
+            id: "1"
+            name: "Local"
+            connection_string: "postgresql://localhost:5432/postgres"
+            tag: "development"
+            color: "#00ed64"
+            is_favorite: true
+        }
+        let c2 = SavedConnection {
+            id: "2"
+            name: "Staging"
+            connection_string: "postgresql://staging/db"
+            tag: "staging"
+            color: "#f59e0b"
+        }
+        let list = upsert_connection([], c1)
+        list = upsert_connection(list, c2)
+        assert list.len() == 2u64
+        // Re-upsert same URI with different casing preserves id and favorite
+        let dup = SavedConnection {
+            id: ""
+            name: "Local Renamed"
+            connection_string: "POSTGRESQL://LOCALHOST:5432/POSTGRES"
+            tag: "testing"
+            color: "#a855f7"
+        }
+        list = upsert_connection(list, dup)
+        assert list.len() == 2u64
+        assert list[0].id == "1"
+        assert list[0].is_favorite == true
+        assert list[0].name == "Local Renamed"
+
+        assert write_connections_to("/mem/.sqlcompass", "/mem/.sqlcompass/conns.json", list)
+        let loaded = load_connections_from("/mem/.sqlcompass/conns.json")
+        assert loaded.len() == 2u64
+        let idxs = filter_connection_indices(loaded, "local", "favorites")
+        assert idxs.len() == 1u64
+        assert idxs[0] == 0u64
+    }
+}
+
+test "tab lifecycle creates, selects, and closes cleanly" {
+    let s = AppState.new([])
+    assert s.tabs.len() == 1u64
+    assert s.tabs[0].display_title() == "New Connection"
+    let second = s.create_tab()
+    assert second == 1u64
+    assert s.tabs.len() == 2u64
+    assert s.active_tab == 1u64
+    s.select_tab(0u64)
+    assert s.active_tab == 0u64
+    s.close_tab(1u64)
+    assert s.tabs.len() == 1u64
+    // Closing last tab resets to a fresh unconnected tab
+    s.close_tab(0u64)
+    assert s.tabs.len() == 1u64
+    assert !s.tabs[0].is_connected
+}
+
+test "headless UI renders connection page and creates a new tab" {
+    let s = AppState.new([
+        SavedConnection {
+            id: "demo"
+            name: "Local PG"
+            connection_string: "postgresql://postgres:postgres@localhost:5432/postgres"
+            tag: "development"
+            color: "#00ed64"
+        }
+    ])
+    let w = ui.Scene.open<Msg>(512u64, 1360.0, 860.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let add_id = ui.key("app_root").child("app_chrome").child("tabbar").child("tabs_row").child("new_tab_btn")
+    w.input_with(mut s, .Activate { id: add_id }, draw) { mut st, move msg, move cmds =>
+        match move msg {
+            .NewTab => { let _ = st.create_tab() }
+            _ => ()
+        }
+        move cmds
+    }
+    assert s.tabs.len() == 2u64
+    assert s.active_tab == 1u64
+}

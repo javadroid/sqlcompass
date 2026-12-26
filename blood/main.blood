@@ -1,0 +1,765 @@
+/// Entry point, root view composition, and state/message dispatcher for native Blood SQLCompass.
+namespace sqlcompass
+
+// ---------------------------------------------------------------------------
+// Root draw
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(bg_root()) })
+    v.stack("app_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("app_chrome", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_title_bar(s, mut v)
+            draw_tab_bar(s, mut v)
+            if s.tabs.get_view(s.active_tab) is .Some(tab) && tab.is_connected {
+                draw_workspace(s, mut v)
+                draw_status_bar(tab.clone(), mut v)
+            } else {
+                draw_connection_page(s, mut v)
+            }
+        }
+        draw_modals(s, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active tab loading helpers
+// ---------------------------------------------------------------------------
+
+priv fn active_tab_uri(tab: TabSession) -> str {
+    match tab.active_conn {
+        .Some(c) => c.connection_string.clone()
+        .None => ""
+    }
+}
+
+priv fn load_table_into_tab(mut tab: TabSession, tbl: TableInfo)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let uri = active_tab_uri(tab)
+    if uri.len() == 0u64 { return }
+    tab.active_table = .Some(tbl.clone())
+    tab.sub_tab = .Data
+    tab.selected_row = .None
+    tab.where_field.set("")
+    tab.select_field.set("*")
+    tab.order_field.set("")
+    tab.limit_field.set("50")
+    tab.offset_field.set("0")
+    let filter = QueryFilter {}
+    let data_sql = build_table_data_sql(tbl.schema, tbl.name, filter)
+    tab.table_data = run_pg_sql(uri, data_sql)
+    tab.structure = fetch_pg_structure(uri, tbl.schema, tbl.name)
+    tab.indexes = fetch_pg_indexes(uri, tbl.schema, tbl.name)
+    tab.foreign_keys = fetch_pg_foreign_keys(uri, tbl.schema, tbl.name)
+    tab.status_msg = ""
+    tab.status_is_err = false
+}
+
+priv fn refresh_active_table_data(mut tab: TabSession)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let .Some(tbl) = tab.active_table.clone() else { return }
+    let uri = active_tab_uri(tab)
+    if uri.len() == 0u64 { return }
+    let lim = std.num.parse_u64(tab.limit_field.value.trim()) ?? 50u64
+    let off = std.num.parse_u64(tab.offset_field.value.trim()) ?? 0u64
+    let filter = QueryFilter {
+        where_clause: tab.where_field.value.clone()
+        select_clause: tab.select_field.value.clone()
+        order_by: tab.order_field.value.clone()
+        limit: lim
+        offset: off
+    }
+    let sql = build_table_data_sql(tbl.schema, tbl.name, filter)
+    tab.table_data = run_pg_sql(uri, sql)
+}
+
+// Replace tab at `idx` cleanly without relying on Vec indexing mutation tricks
+priv fn update_tab_at(mut s: AppState, idx: u64, update: |mut TabSession| -> ()) {
+    let old = std.mem.take(mut s.tabs)
+    let out: Vec<TabSession> = Vec.with_capacity<TabSession>(old.len())
+    let i: u64 = 0u64
+    for t in move old {
+        if i == idx {
+            update(mut t)
+        }
+        out.push(move t)
+        i += 1u64
+    }
+    s.tabs = move out
+}
+
+// ---------------------------------------------------------------------------
+// Message handler (pure + host capabilities)
+// ---------------------------------------------------------------------------
+
+pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env }
+{
+    match move msg {
+        .Noop => ()
+
+        // --- Tab bar ---
+        .NewTab => {
+            let _ = s.create_tab()
+        }
+        .SelectTab(idx) => {
+            s.select_tab(idx)
+        }
+        .CloseTab(idx) => {
+            s.close_tab(idx)
+        }
+        .CycleTabNext => {
+            if s.tabs.len() > 1u64 {
+                s.active_tab = (s.active_tab + 1u64) % s.tabs.len()
+            }
+        }
+        .CycleTabPrev => {
+            if s.tabs.len() > 1u64 {
+                s.active_tab = (s.active_tab + s.tabs.len() - 1u64) % s.tabs.len()
+            }
+        }
+        .DuplicateActiveTab => {
+            if s.tabs.get_cloned(s.active_tab) is .Some(src) {
+                let id = s.next_tab_id
+                s.next_tab_id += 1u64
+                src.id = id
+                src.custom_title = "${src.display_title()} (Copy)"
+                s.tabs.push(move src)
+                s.active_tab = s.tabs.len() - 1u64
+            }
+        }
+        .OpenRenameTab(idx) => {
+            if s.tabs.get_view(idx) is .Some(t) {
+                let tf = ui.TextField {}
+                tf.set(t.display_title())
+                s.rename_tab_modal = RenameTabModal { open: true, tab_index: idx, title_field: tf }
+            }
+        }
+        .RenameTabFieldChange(change) => {
+            let _ = s.rename_tab_modal.title_field.apply_change(change)
+        }
+        .CommitRenameTab => {
+            let idx = s.rename_tab_modal.tab_index
+            let title = s.rename_tab_modal.title_field.value.trim()
+            if title.len() > 0u64 {
+                update_tab_at(mut s, idx) { mut t =>
+                    t.custom_title = title.clone()
+                }
+            }
+            s.rename_tab_modal.open = false
+        }
+        .CancelRenameTab => {
+            s.rename_tab_modal.open = false
+        }
+
+        // --- Connection form ---
+        .ConnNameChange(change) => {
+            let _ = s.conn_form.name_field.apply_change(change)
+        }
+        .ConnUriChange(change) => {
+            let _ = s.conn_form.uri_field.apply_change(change)
+        }
+        .ConnSearchChange(change) => {
+            let _ = s.conn_form.search_field.apply_change(change)
+        }
+        .ConnTimeoutChange(change) => {
+            let _ = s.conn_form.timeout_field.apply_change(change)
+        }
+        .SelectConnTag(tag) => {
+            s.conn_form.tag = tag.clone()
+            s.conn_form.color_hex = tag_default_hex(tag)
+        }
+        .SelectConnColor(hex) => {
+            s.conn_form.color_hex = hex
+        }
+        .SelectConnFilter(flt) => {
+            s.conn_form.filter_tag = flt
+        }
+        .ToggleConnAdvanced => {
+            s.conn_form.show_advanced = !s.conn_form.show_advanced
+        }
+        .CycleConnSsl => {
+            s.conn_form.ssl_mode = if s.conn_form.ssl_mode == "prefer" { "require" }
+                else if s.conn_form.ssl_mode == "require" { "disable" }
+                else { "prefer" }
+        }
+        .TestConnection => {
+            let uri = s.conn_form.uri_field.value.trim()
+            let res = test_pg_connection(uri)
+            s.conn_form.test_ok = .Some(res.ok)
+            s.conn_form.test_msg = if res.ok {
+                "Connected (${res.latency_ms}ms) - ${truncate_text(res.version, 44u64)}"
+            } else {
+                res.error
+            }
+        }
+        .SaveFormConnection => {
+            let uri = s.conn_form.uri_field.value.trim()
+            if uri.len() == 0u64 { return }
+            let name = if s.conn_form.name_field.value.trim().len() > 0u64 {
+                s.conn_form.name_field.value.trim()
+            } else {
+                "Database"
+            }
+            let conn = SavedConnection {
+                id: ""
+                name
+                connection_string: uri
+                db_type: "postgresql"
+                tag: s.conn_form.tag.clone()
+                color: s.conn_form.color_hex.clone()
+            }
+            s.saved_connections = upsert_connection(s.saved_connections, conn)
+            let _ = write_connections(s.saved_connections)
+            s.conn_form.save_notice = "Saved!"
+        }
+        .ConnectFromForm => {
+            connect_active_tab(
+                mut s,
+                s.conn_form.uri_field.value.clone(),
+                s.conn_form.name_field.value.clone(),
+                s.conn_form.tag.clone(),
+                s.conn_form.color_hex.clone(),
+            )
+        }
+        .FillFromSaved(idx) => {
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                s.conn_form.name_field.set(c.name)
+                s.conn_form.uri_field.set(c.connection_string)
+                s.conn_form.tag = c.tag.clone()
+                s.conn_form.color_hex = c.color.clone()
+            }
+        }
+        .ConnectFromSaved(idx) => {
+            if s.saved_connections.get_cloned(idx) is .Some(c) {
+                connect_active_tab(mut s, c.connection_string, c.name, c.tag, c.color)
+            }
+        }
+        .ToggleFavoriteSaved(idx) => {
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                let id = c.id.clone()
+                s.saved_connections = toggle_favorite_by_id(s.saved_connections, id)
+                let _ = write_connections(s.saved_connections)
+            }
+        }
+        .DeleteSaved(idx) => {
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                let id = c.id.clone()
+                s.saved_connections = remove_connection_by_id(s.saved_connections, id)
+                let _ = write_connections(s.saved_connections)
+            }
+        }
+        .OpenEditSaved(idx) => {
+            if s.saved_connections.get_view(idx) is .Some(c) {
+                let nf = ui.TextField {}
+                nf.set(c.name)
+                let uf = ui.TextField {}
+                uf.set(c.connection_string)
+                s.edit_conn_modal = EditConnModal {
+                    open: true
+                    id: c.id.clone()
+                    name_field: nf
+                    uri_field: uf
+                    tag: c.tag.clone()
+                    color_hex: c.color.clone()
+                    is_favorite: c.is_favorite
+                }
+            }
+        }
+        .EditConnNameChange(change) => { let _ = s.edit_conn_modal.name_field.apply_change(change) }
+        .EditConnUriChange(change) => { let _ = s.edit_conn_modal.uri_field.apply_change(change) }
+        .EditConnSelectTag(tag) => {
+            s.edit_conn_modal.tag = tag.clone()
+            s.edit_conn_modal.color_hex = tag_default_hex(tag)
+        }
+        .EditConnSelectColor(hex) => { s.edit_conn_modal.color_hex = hex }
+        .SaveEditConn => {
+            let updated = SavedConnection {
+                id: s.edit_conn_modal.id.clone()
+                name: s.edit_conn_modal.name_field.value.trim()
+                connection_string: s.edit_conn_modal.uri_field.value.trim()
+                db_type: "postgresql"
+                tag: s.edit_conn_modal.tag.clone()
+                color: s.edit_conn_modal.color_hex.clone()
+                is_favorite: s.edit_conn_modal.is_favorite
+            }
+            s.saved_connections = replace_connection_by_id(s.saved_connections, updated)
+            let _ = write_connections(s.saved_connections)
+            s.edit_conn_modal.open = false
+        }
+        .CancelEditConn => { s.edit_conn_modal.open = false }
+
+        // --- Workspace / Sidebar ---
+        .DisconnectActive => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let id = t.id
+                t = TabSession.new(id)
+            }
+        }
+        .RefreshTables => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let uri = active_tab_uri(t)
+                if uri.len() > 0u64 {
+                    t.tables = fetch_pg_tables(uri, t.active_schema)
+                    t.status_msg = "Refreshed ${t.tables.len()} tables."
+                    t.status_is_err = false
+                }
+            }
+        }
+        .SelectSchema(schema) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                t.active_schema = schema.clone()
+                let uri = active_tab_uri(t)
+                if uri.len() > 0u64 {
+                    t.tables = fetch_pg_tables(uri, schema)
+                    if t.tables.get_cloned(0u64) is .Some(first) {
+                        load_table_into_tab(mut t, first)
+                    } else {
+                        t.active_table = .None
+                    }
+                }
+            }
+        }
+        .TableSearchChange(change) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let _ = t.table_search_field.apply_change(change)
+            }
+        }
+        .ClickTable(tbl_idx) => {
+            let now = std.perf.now_ns()
+            let open_new = false
+            let target_tbl: Option<TableInfo> = .None
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                if t.tables.get_cloned(tbl_idx) is .Some(tbl) {
+                    let delta = if now >= t.last_click_ns { now - t.last_click_ns } else { 999_999_999u64 }
+                    open_new = t.last_click_table == tbl.name && delta < 400_000_000u64
+                    target_tbl = .Some(move tbl)
+                }
+            }
+            if target_tbl is .Some(tbl) {
+                if open_new {
+                    open_table_in_new_tab(mut s, tbl)
+                } else {
+                    let idx = s.active_tab
+                    update_tab_at(mut s, idx) { mut t =>
+                        t.last_click_table = tbl.name.clone()
+                        t.last_click_ns = now
+                        load_table_into_tab(mut t, tbl)
+                    }
+                }
+            }
+        }
+        .OpenTableNewTab(tbl_idx) => {
+            let target: Option<TableInfo> = match s.tabs.get_view(s.active_tab) {
+                .Some(t) => t.tables.get_cloned(tbl_idx)
+                .None => .None
+            }
+            if target is .Some(tbl) {
+                open_table_in_new_tab(mut s, tbl)
+            }
+        }
+        .SelectSubTab(st) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.sub_tab = st }
+        }
+        .SelectViewMode(vm) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.view_mode = vm }
+        }
+
+        // --- Query filters ---
+        .WhereChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.where_field.apply_change(change) } }
+        .SelectChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.select_field.apply_change(change) } }
+        .OrderChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.order_field.apply_change(change) } }
+        .LimitChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.limit_field.apply_change(change) } }
+        .OffsetChange(change) => { let idx = s.active_tab; update_tab_at(mut s, idx) { mut t => let _ = t.offset_field.apply_change(change) } }
+        .RunFilterQuery => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => refresh_active_table_data(mut t) }
+        }
+        .ResetFilters => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                t.where_field.set("")
+                t.select_field.set("*")
+                t.order_field.set("")
+                t.limit_field.set("50")
+                t.offset_field.set("0")
+                refresh_active_table_data(mut t)
+            }
+        }
+        .PrevPage => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
+                let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
+                let next_off = if off > lim { off - lim } else { 0u64 }
+                t.offset_field.set("$next_off")
+                refresh_active_table_data(mut t)
+            }
+        }
+        .NextPage => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let lim = clamp_limit(std.num.parse_u64(t.limit_field.value.trim()) ?? 50u64)
+                let off = std.num.parse_u64(t.offset_field.value.trim()) ?? 0u64
+                let next_off = off + lim
+                t.offset_field.set("$next_off")
+                refresh_active_table_data(mut t)
+            }
+        }
+
+        // --- SQL Console ---
+        .SqlChange(change) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => let _ = t.sql_field.apply_change(change) }
+        }
+        .RunRawSql => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let uri = active_tab_uri(t)
+                let sql = t.sql_field.value.trim()
+                if uri.len() > 0u64 && sql.len() > 0u64 {
+                    t.sql_result = run_pg_sql(uri, sql)
+                }
+            }
+        }
+
+        // --- Row CRUD ---
+        .SelectRow(ri) => {
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t => t.selected_row = .Some(ri) }
+        }
+        .OpenInsertRow => {
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                let cnames: Vec<str> = []
+                let ctypes: Vec<str> = []
+                let cpks: Vec<bool> = []
+                let fields: Vec<ui.TextField> = []
+                for c in t.structure {
+                    cnames.push(c.name.clone())
+                    ctypes.push(c.data_type.clone())
+                    cpks.push(c.is_primary_key)
+                    fields.push(ui.TextField {})
+                }
+                s.row_modal = RowModalState {
+                    open: true
+                    is_edit: false
+                    col_names: move cnames
+                    col_types: move ctypes
+                    col_is_pk: move cpks
+                    fields: move fields
+                }
+            }
+        }
+        .OpenEditRow(ri) => {
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                if t.table_data.rows.get_view(ri) is .Some(row) {
+                    let cnames: Vec<str> = []
+                    let ctypes: Vec<str> = []
+                    let cpks: Vec<bool> = []
+                    let fields: Vec<ui.TextField> = []
+                    for c in t.structure {
+                        cnames.push(c.name.clone())
+                        ctypes.push(c.data_type.clone())
+                        cpks.push(c.is_primary_key)
+                        let tf = ui.TextField {}
+                        if find_row_cell_by_col(c.name, t.table_data.columns, row.clone()) is .Some(val) {
+                            tf.set(val)
+                        }
+                        fields.push(move tf)
+                    }
+                    s.row_modal = RowModalState {
+                        open: true
+                        is_edit: true
+                        row_index: ri
+                        col_names: move cnames
+                        col_types: move ctypes
+                        col_is_pk: move cpks
+                        fields: move fields
+                    }
+                }
+            }
+        }
+        .RowModalFieldChange { idx: fi, change } => {
+            let old = std.mem.take(mut s.row_modal.fields)
+            let out: Vec<ui.TextField> = Vec.with_capacity<ui.TextField>(old.len())
+            let i: u64 = 0u64
+            for f in move old {
+                if i == fi { let _ = f.apply_change(change) }
+                out.push(move f)
+                i += 1u64
+            }
+            s.row_modal.fields = move out
+        }
+        .SaveRowModal => {
+            let vals: Vec<str> = []
+            for f in s.row_modal.fields { vals.push(f.value.clone()) }
+            let is_edit = s.row_modal.is_edit
+            let ri = s.row_modal.row_index
+            let err_out = ""
+            let ok = false
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                let sql_opt: Option<str> = if is_edit {
+                    match t.table_data.rows.get_view(ri) {
+                        .Some(old_r) => build_update_sql(tbl.schema, tbl.name, t.structure, old_r.clone(), vals, t.table_data.columns)
+                        .None => .None
+                    }
+                } else {
+                    build_insert_sql(tbl.schema, tbl.name, t.structure, vals)
+                }
+                match sql_opt {
+                    .Some(sql) => {
+                        let res = run_pg_sql(uri, sql)
+                        if res.error.len() > 0u64 {
+                            err_out = res.error
+                        } else {
+                            ok = true
+                            refresh_active_table_data(mut t)
+                            t.status_msg = if is_edit { "Row updated." } else { "Row inserted." }
+                            t.status_is_err = false
+                        }
+                    }
+                    .None => {
+                        err_out = if is_edit { "No changes detected or table lacks primary key." } else { "No values to insert." }
+                    }
+                }
+            }
+            if ok { s.row_modal.open = false } else { s.row_modal.error_msg = err_out }
+        }
+        .CancelRowModal => { s.row_modal.open = false }
+
+        // --- Confirm Modal ---
+        .OpenConfirmDropTable => {
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
+                s.confirm_modal = ConfirmModalState { open: true, kind: .DropTable, target_name: "${tbl.schema}.${tbl.name}" }
+            }
+        }
+        .OpenConfirmTruncateTable => {
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
+                s.confirm_modal = ConfirmModalState { open: true, kind: .TruncateTable, target_name: "${tbl.schema}.${tbl.name}" }
+            }
+        }
+        .OpenConfirmDeleteRow(ri) => {
+            if s.tabs.get_view(s.active_tab) is .Some(t) && t.active_table is .Some(tbl) {
+                s.confirm_modal = ConfirmModalState { open: true, kind: .DeleteRow, target_name: "${tbl.schema}.${tbl.name}", row_index: ri }
+            }
+        }
+        .ExecuteConfirmModal => {
+            let kind = s.confirm_modal.kind
+            let ri = s.confirm_modal.row_index
+            let idx = s.active_tab
+            update_tab_at(mut s, idx) { mut t =>
+                let .Some(tbl) = t.active_table.clone() else { return }
+                let uri = active_tab_uri(t)
+                match kind {
+                    .DropTable => {
+                        let res = run_pg_sql(uri, build_drop_sql(tbl.schema, tbl.name))
+                        if res.error.len() > 0u64 {
+                            t.status_msg = res.error
+                            t.status_is_err = true
+                        } else {
+                            t.tables = fetch_pg_tables(uri, t.active_schema)
+                            t.active_table = .None
+                            t.status_msg = "Dropped table ${tbl.name}."
+                            t.status_is_err = false
+                        }
+                    }
+                    .TruncateTable => {
+                        let res = run_pg_sql(uri, build_truncate_sql(tbl.schema, tbl.name))
+                        if res.error.len() > 0u64 {
+                            t.status_msg = res.error
+                            t.status_is_err = true
+                        } else {
+                            refresh_active_table_data(mut t)
+                            t.status_msg = "Truncated table ${tbl.name}."
+                            t.status_is_err = false
+                        }
+                    }
+                    .DeleteRow => {
+                        if t.table_data.rows.get_view(ri) is .Some(row) {
+                            match build_delete_sql(tbl.schema, tbl.name, t.structure, row.clone(), t.table_data.columns) {
+                                .Some(sql) => {
+                                    let res = run_pg_sql(uri, sql)
+                                    if res.error.len() > 0u64 {
+                                        t.status_msg = res.error
+                                        t.status_is_err = true
+                                    } else {
+                                        refresh_active_table_data(mut t)
+                                        t.status_msg = "Deleted row."
+                                        t.status_is_err = false
+                                    }
+                                }
+                                .None => {
+                                    t.status_msg = "Cannot delete row: no primary key found."
+                                    t.status_is_err = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            s.confirm_modal.open = false
+        }
+        .CancelConfirmModal => { s.confirm_modal.open = false }
+
+        // --- Transfer Modal ---
+        .OpenTransferModal => {
+            let sf = ui.TextField {}
+            if s.tabs.get_view(s.active_tab) is .Some(t) {
+                sf.set(active_tab_uri(t))
+                let scf = ui.TextField {}
+                scf.set(t.active_schema)
+                let tf = ui.TextField {}
+                if t.active_table is .Some(tbl) { tf.set(tbl.name) }
+                s.transfer_modal = TransferModalState {
+                    open: true
+                    source_field: sf
+                    target_field: ui.TextField {}
+                    schema_field: scf
+                    tables_field: tf
+                }
+            } else {
+                s.transfer_modal.open = true
+            }
+        }
+        .CloseTransferModal => { s.transfer_modal.open = false }
+        .TransferSourceChange(change) => { let _ = s.transfer_modal.source_field.apply_change(change) }
+        .TransferTargetChange(change) => { let _ = s.transfer_modal.target_field.apply_change(change) }
+        .TransferSchemaChange(change) => { let _ = s.transfer_modal.schema_field.apply_change(change) }
+        .TransferTablesChange(change) => { let _ = s.transfer_modal.tables_field.apply_change(change) }
+        .TransferSetMode(mode) => { s.transfer_modal.mode = mode }
+        .TransferToggleFk => { s.transfer_modal.disable_fk = !s.transfer_modal.disable_fk }
+        .TransferPickSourceSaved(i) => {
+            if s.saved_connections.get_view(i) is .Some(c) { s.transfer_modal.source_field.set(c.connection_string) }
+        }
+        .TransferPickTargetSaved(i) => {
+            if s.saved_connections.get_view(i) is .Some(c) { s.transfer_modal.target_field.set(c.connection_string) }
+        }
+        .ExecuteTransfer => {
+            let raw_tbls = s.transfer_modal.tables_field.value.split(",")
+            let names: Vec<str> = []
+            for p in raw_tbls {
+                let tr = p.trim()
+                if tr.len() > 0u64 { names.push(tr) }
+            }
+            if names.len() == 0u64 {
+                s.transfer_modal.status_msg = "Specify at least one table name."
+                s.transfer_modal.is_err = true
+                return
+            }
+            let sum = run_pg_transfer(
+                s.transfer_modal.source_field.value.trim(),
+                s.transfer_modal.target_field.value.trim(),
+                s.transfer_modal.schema_field.value.trim(),
+                names,
+                s.transfer_modal.mode,
+                s.transfer_modal.disable_fk,
+            )
+            s.transfer_modal.status_msg = sum.message
+            s.transfer_modal.is_err = !sum.ok
+        }
+    }
+}
+
+priv fn connect_active_tab(mut s: AppState, uri: str, name: str, tag: str, color: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env }
+{
+    let clean_uri = uri.trim()
+    if clean_uri.len() == 0u64 {
+        s.conn_form.conn_error = "Please enter a connection URI."
+        return
+    }
+    let meta = connect_pg_meta(clean_uri)
+    if !meta.ok {
+        s.conn_form.conn_error = meta.error
+        return
+    }
+    s.conn_form.conn_error = ""
+    let final_name = if name.trim().len() > 0u64 { name.trim() } else { meta.database.clone() }
+    let final_tag = if tag.len() > 0u64 { tag.clone() } else { "development" }
+    let final_color = if color.len() > 0u64 { color.clone() } else { tag_default_hex(final_tag) }
+    let saved_conn = SavedConnection {
+        id: ""
+        name: final_name
+        connection_string: clean_uri.clone()
+        db_type: "postgresql"
+        tag: final_tag
+        color: final_color
+        last_connected_at: "${std.perf.now_ns()}"
+    }
+    s.saved_connections = upsert_connection(s.saved_connections, saved_conn)
+    let _ = write_connections(s.saved_connections)
+
+    let first_schema = meta.schemas.get_cloned(0u64) ?? "public"
+    let tables = fetch_pg_tables(clean_uri, first_schema)
+    let idx = s.active_tab
+    update_tab_at(mut s, idx) { mut t =>
+        t.is_connected = true
+        t.active_conn = .Some(saved_conn.clone())
+        t.server_version = meta.version.clone()
+        t.latency_ms = meta.latency_ms
+        t.conn_error = ""
+        t.active_database = meta.database.clone()
+        t.active_schema = first_schema.clone()
+        t.schemas = meta.schemas.clone()
+        t.databases = meta.databases.clone()
+        t.tables = tables.clone()
+        if t.tables.get_cloned(0u64) is .Some(first_tbl) {
+            load_table_into_tab(mut t, first_tbl)
+        }
+    }
+}
+
+pub fn open_table_in_new_tab(mut s: AppState, tbl: TableInfo)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let .Some(cur) = s.tabs.get_view(s.active_tab) else { return }
+    if !cur.is_connected { return }
+    let new_id = s.next_tab_id
+    s.next_tab_id += 1u64
+    let nt = TabSession.new(new_id)
+    nt.is_connected = true
+    nt.active_conn = cur.active_conn.clone()
+    nt.server_version = cur.server_version.clone()
+    nt.latency_ms = cur.latency_ms
+    nt.active_database = cur.active_database.clone()
+    nt.active_schema = cur.active_schema.clone()
+    nt.schemas = cur.schemas.clone()
+    nt.databases = cur.databases.clone()
+    nt.tables = cur.tables.clone()
+    load_table_into_tab(mut nt, tbl)
+    s.tabs.push(move nt)
+    s.active_tab = s.tabs.len() - 1u64
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        for a in args {
+            if a == "--version" || a == "-V" {
+                let wrote = try { std.sys.Stdio.write_out("SQLCompass v1.0.0 (Blood native)\n")?; true } catch { e => { dbg(e); false } }
+                return if wrote { 0u8 } else { 1u8 }
+            }
+        }
+        let saved = load_connections()
+        let state = AppState.new(move saved)
+        ui.app.run(
+            "SQLCompass — Native Blood",
+            1360.0,
+            860.0,
+            move state,
+            |st, mut v| draw(st, mut v),
+            |mut st, move msg, mut cmds| handle_msg(mut st, move msg, mut cmds),
+        )
+    }
+}

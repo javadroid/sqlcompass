@@ -1,0 +1,196 @@
+/// LeafyGreen dark palette, environment tag metadata, and style helpers for SQLCompass.
+namespace sqlcompass
+
+// Core LeafyGreen / SQLCompass palette (matches src/components/* hex colors)
+pub fn bg_root() -> ui.Color { ui.Color.from_rgb(0x001e2b, 1.0) }
+pub fn bg_tabbar() -> ui.Color { ui.Color.from_rgb(0x001721, 1.0) }
+pub fn bg_input() -> ui.Color { ui.Color.from_rgb(0x0c1821, 1.0) }
+pub fn bg_card() -> ui.Color { ui.Color.from_rgb(0x1c2d38, 1.0) }
+pub fn bg_card_alt() -> ui.Color { ui.Color.from_rgb(0x14222c, 1.0) }
+pub fn bg_hover() -> ui.Color { ui.Color.from_rgb(0x253746, 1.0) }
+pub fn bg_pressed() -> ui.Color { ui.Color.from_rgb(0x2f4354, 1.0) }
+pub fn border_subtle() -> ui.Color { ui.Color.from_rgb(0x21313c, 1.0) }
+pub fn border_main() -> ui.Color { ui.Color.from_rgb(0x3d4f58, 1.0) }
+
+pub fn accent_green() -> ui.Color { ui.Color.from_rgb(0x00ed64, 1.0) }
+pub fn accent_green_hover() -> ui.Color { ui.Color.from_rgb(0x00c853, 1.0) }
+pub fn accent_green_dark() -> ui.Color { ui.Color.from_rgb(0x00684a, 1.0) }
+pub fn accent_green_mid() -> ui.Color { ui.Color.from_rgb(0x00a35c, 1.0) }
+pub fn accent_blue() -> ui.Color { ui.Color.from_rgb(0x0498ec, 1.0) }
+pub fn accent_amber() -> ui.Color { ui.Color.from_rgb(0xf59e0b, 1.0) }
+pub fn accent_red() -> ui.Color { ui.Color.from_rgb(0xdb3030, 1.0) }
+pub fn bg_danger_dark() -> ui.Color { ui.Color.from_rgb(0x5b0000, 1.0) }
+pub fn text_danger_light() -> ui.Color { ui.Color.from_rgb(0xffcdc7, 1.0) }
+pub fn accent_purple() -> ui.Color { ui.Color.from_rgb(0xa855f7, 1.0) }
+pub fn accent_pink() -> ui.Color { ui.Color.from_rgb(0xec4899, 1.0) }
+pub fn accent_slate() -> ui.Color { ui.Color.from_rgb(0x64748b, 1.0) }
+
+pub fn text_white() -> ui.Color { ui.Color.from_rgb(0xffffff, 1.0) }
+pub fn text_primary() -> ui.Color { ui.Color.from_rgb(0xe8edeb, 1.0) }
+pub fn text_muted() -> ui.Color { ui.Color.from_rgb(0x889397, 1.0) }
+pub fn text_dim() -> ui.Color { ui.Color.from_rgb(0x5c6c75, 1.0) }
+pub fn text_on_green() -> ui.Color { ui.Color.from_rgb(0x001e2b, 1.0) }
+pub fn backdrop_dark() -> ui.Color { ui.Color.from_rgb(0x000d14, 0.80) }
+
+pub const PRESET_COLOR_HEX: [str; 7] = [
+    "#00ed64",
+    "#db3030",
+    "#f59e0b",
+    "#0498ec",
+    "#a855f7",
+    "#ec4899",
+    "#64748b",
+]
+
+pub const PRESET_COLOR_NAMES: [str; 7] = [
+    "Green",
+    "Red",
+    "Orange",
+    "Blue",
+    "Purple",
+    "Pink",
+    "Slate",
+]
+
+pub const PRESET_TAGS: [str; 4] = [
+    "development",
+    "staging",
+    "production",
+    "testing",
+]
+
+pub const PRESET_TAG_LABELS: [str; 4] = [
+    "Development",
+    "Staging",
+    "Production",
+    "Testing",
+]
+
+pub fn tag_default_hex(tag: str) -> str {
+    let low = std.text.lower(tag)
+    if low == "production" { "#db3030" }
+    else if low == "staging" { "#f59e0b" }
+    else if low == "testing" { "#a855f7" }
+    else { "#00ed64" }
+}
+
+pub fn tag_short_label(tag: str) -> str {
+    let up = std.text.upper(tag)
+    if up.len() <= 4u64 { up } else { up[0u64..4u64].clone() }
+}
+
+pub fn color_from_hex(hex: str) -> ui.Color {
+    let h = std.text.lower(hex.trim())
+    if h == "#00ed64" { accent_green() }
+    else if h == "#db3030" { accent_red() }
+    else if h == "#f59e0b" { accent_amber() }
+    else if h == "#0498ec" { accent_blue() }
+    else if h == "#a855f7" { accent_purple() }
+    else if h == "#ec4899" { accent_pink() }
+    else if h == "#64748b" { accent_slate() }
+    else { parse_hex_color(h) ?? accent_green() }
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u32()) }
+    else { .None }
+}
+
+priv fn parse_hex_color(h: str) -> Option<ui.Color> {
+    let start: u64 = if h.starts_with("#") { 1u64 } else { 0u64 }
+    if h.len() - start != 6u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..6u64 {
+        let d = hex_digit(std.text.byte(h, start + i))?
+        acc = (acc << 4u32) | d
+    }
+    .Some(ui.Color.from_rgb(acc, 1.0))
+}
+
+pub fn truncate_text(s: str, max_len: u64) -> str {
+    if s.len() <= max_len || max_len < 4u64 { return s.clone() }
+    let cut = s.floor_char_boundary(max_len - 3u64)
+    "${s[0u64..cut]}..."
+}
+
+pub fn make_input_style<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(border_main())
+        bg: .Some(bg_input())
+        color: .Some(text_white())
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        focus_for: id
+    })
+}
+
+pub fn make_mono_input_style<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(border_main())
+        bg: .Some(bg_input())
+        color: .Some(text_white())
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        focus_for: id
+    })
+}
+
+pub fn make_primary_btn_style<Msg>(mut v: ui.View<Msg>, disabled: bool) -> ui.StyleId {
+    let bg = if disabled { accent_green_dark() } else { accent_green() }
+    let hov = if disabled { accent_green_dark() } else { accent_green_hover() }
+    let fg = if disabled { text_muted() } else { text_on_green() }
+    v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 7.0)
+        radius: 7.0
+        bg: .Some(bg)
+        hover_bg: .Some(hov)
+        pressed_bg: .Some(hov)
+        color: .Some(fg)
+        font: ui.Font.sized(12.0, ui.FACE_BOLD)
+    })
+}
+
+pub fn make_dark_green_btn_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 6.0
+        bg: .Some(accent_green_dark())
+        hover_bg: .Some(accent_green_mid())
+        pressed_bg: .Some(accent_green_mid())
+        color: .Some(text_white())
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+}
+
+pub fn make_secondary_btn_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(11.0, 6.0)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(border_main())
+        bg: .Some(bg_hover())
+        hover_bg: .Some(bg_pressed())
+        pressed_bg: .Some(bg_pressed())
+        color: .Some(text_primary())
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+}
+
+pub fn make_danger_btn_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(accent_red())
+        bg: .Some(bg_danger_dark())
+        hover_bg: .Some(accent_red())
+        pressed_bg: .Some(accent_red())
+        color: .Some(text_danger_light())
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+}

@@ -1,0 +1,924 @@
+/// Connected workspace (sidebar + data/structure/indexes/FKs/SQL views) and overlay modals.
+namespace sqlcompass
+
+// ---------------------------------------------------------------------------
+// Workspace Shell (Sidebar + Main Area)
+// ---------------------------------------------------------------------------
+
+pub fn draw_workspace(s: AppState, mut v: ui.View<Msg>) {
+    let .Some(tab) = s.tabs.get_view(s.active_tab) else { return }
+    v.row("workspace_split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        draw_sidebar(tab, mut v)
+        draw_main_panel(tab, mut v)
+    }
+}
+
+priv fn draw_sidebar(tab: TabSession, mut v: ui.View<Msg>) {
+    let sb_st = v.style(ui.Style {
+        bg: .Some(bg_root())
+        border_w: 1.0
+        border: .Some(border_subtle())
+    })
+    let head_st = v.style(ui.Style {
+        bg: .Some(bg_input())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets.all(10.0)
+    })
+    let tag_col = match tab.active_conn {
+        .Some(c) => color_from_hex(c.color)
+        .None => accent_green()
+    }
+    let dot_st = v.style(ui.Style {
+        radius: 4.0
+        corners: .Circle
+        bg: .Some(tag_col)
+    })
+    let cname_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+    })
+    let tag_pill_st = v.style(ui.Style {
+        bg: .Some(tag_col.with_alpha(0.18))
+        border_w: 1.0
+        border: .Some(tag_col.with_alpha(0.55))
+        radius: 3.0
+        pad: ui.Insets.xy(4.0, 1.0)
+        color: .Some(tag_col)
+        font: ui.Font.sized(9.0, ui.FACE_BOLD)
+    })
+    let section_lbl_st = v.style(ui.Style {
+        color: .Some(text_muted())
+        font: ui.Font.sized(10.0, ui.FACE_BOLD)
+    })
+    let refresh_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        hover_bg: .Some(bg_hover())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        color: .Some(text_muted())
+        font: ui.Font.sized(10.0, ui.FACE_BOLD)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fill, gap: 0.0, style: sb_st }) { mut v =>
+        // Connection header card
+        v.col("sb_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: head_st }) { mut v =>
+            v.row("sb_conn_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.rect("dot", ui.Box.fixed(8.0, 8.0).with_style(dot_st))
+                let cname = match tab.active_conn {
+                    .Some(c) => truncate_text(c.name, 16u64)
+                    .None => "Database"
+                }
+                v.text("cname", std.text.upper(cname), cname_st)
+                if tab.active_conn is .Some(c) && c.tag.len() > 0u64 {
+                    v.text("ctag", tag_short_label(c.tag), tag_pill_st)
+                }
+                v.space()
+                v.button_styled("ref_tbls", "R", refresh_st, .RefreshTables)
+            }
+
+            // Schema selector pills
+            v.row("schema_pills", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                let max_sch: u64 = if tab.schemas.len() > 4u64 { 4u64 } else { tab.schemas.len() }
+                for i in 0u64..max_sch {
+                    let .Some(sch) = tab.schemas.get_cloned(i) else { continue }
+                    let active = sch == tab.active_schema
+                    let sst = v.style(ui.Style {
+                        bg: .Some(if active { accent_green_dark() } else { bg_card() })
+                        hover_bg: .Some(bg_hover())
+                        border_w: 1.0
+                        border: .Some(if active { accent_green_mid() } else { border_subtle() })
+                        radius: 4.0
+                        pad: ui.Insets.xy(7.0, 2.0)
+                        color: .Some(if active { accent_green() } else { text_muted() })
+                        font: ui.Font.sized(10.0, ui.FACE_MONO)
+                    })
+                    v.button_styled("sch_$i", truncate_text(sch, 10u64), sst, .SelectSchema(sch.clone()))
+                }
+            }
+
+            // Action row: + New Tab & Transfer
+            v.row("sb_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                let nt_st = make_secondary_btn_style(mut v)
+                let tr_st = make_dark_green_btn_style(mut v)
+                v.button_styled("sb_new_tab", "+ New Tab", nt_st, .NewTab)
+                v.button_styled("sb_transfer", "Transfer", tr_st, .OpenTransferModal)
+            }
+        }
+
+        // Table search box
+        let search_pad_st = v.style(ui.Style {
+            border_w: 1.0
+            border: .Some(border_subtle())
+            pad: ui.Insets.all(8.0)
+        })
+        v.col("sb_search_wrap", ui.Box { w: .Fill, h: .Hug, style: search_pad_st }) { mut v =>
+            let sid = v.scope_id().child("tbl_search")
+            let sst = make_input_style(mut v, sid)
+            v.text_field("tbl_search", "Filter tables...", tab.table_search_field, .{ h: .Fixed { pt: 30.0 }, style: sst }, |move c| Msg.TableSearchChange(move c))
+        }
+
+        // Filter matching tables
+        let q = std.text.lower(tab.table_search_field.value.trim())
+        let match_indices: Vec<u64> = []
+        for i in 0u64..tab.tables.len() {
+            if tab.tables.get_view(i) is .Some(t) {
+                if q.len() == 0u64 || std.text.lower(t.name).contains(q) {
+                    match_indices.push(i)
+                }
+            }
+        }
+
+        v.scroll("tbl_scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { mut v =>
+            v.col("tbl_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("tbl_hdr", "TABLES (${match_indices.len()})", section_lbl_st)
+                if match_indices.len() == 0u64 {
+                    let empty_st = v.style(ui.Style {
+                        color: .Some(text_dim())
+                        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                        pad: ui.Insets.xy(4.0, 12.0)
+                    })
+                    v.text("no_tbls", "No tables in '${tab.active_schema}'", empty_st)
+                } else {
+                    for idx in match_indices {
+                        let .Some(tbl) = tab.tables.get_view(idx) else { continue }
+                        let is_sel = match tab.active_table {
+                            .Some(a) => a.name == tbl.name && a.schema == tbl.schema
+                            .None => false
+                        }
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if is_sel { bg_card() } else { ui.Color.clear() })
+                            hover_bg: .Some(bg_card())
+                            border_w: if is_sel { 1.0 } else { 0.0 }
+                            border: .Some(if is_sel { accent_green() } else { ui.Color.clear() })
+                            radius: 5.0
+                            pad: ui.Insets.xy(6.0, 4.0)
+                        })
+                        let name_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            color: .Some(if is_sel { accent_green() } else { text_primary() })
+                            font: ui.Font.sized(11.0, if is_sel { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                            pad: ui.Insets.xy(2.0, 1.0)
+                        })
+                        let count_st = v.style(ui.Style {
+                            bg: .Some(bg_input())
+                            border_w: 1.0
+                            border: .Some(border_subtle())
+                            radius: 4.0
+                            pad: ui.Insets.xy(5.0, 1.0)
+                            color: .Some(text_muted())
+                            font: ui.Font.sized(9.0, ui.FACE_MONO)
+                        })
+                        let plus_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(bg_hover())
+                            radius: 4.0
+                            pad: ui.Insets.xy(5.0, 1.0)
+                            color: .Some(text_muted())
+                            font: ui.Font.sized(11.0, ui.FACE_BOLD)
+                        })
+                        v.row_ix(idx, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0, style: row_st }) { mut v =>
+                            v.button_styled("pick_tbl", truncate_text(tbl.name, 19u64), name_st, .ClickTable(idx))
+                            v.space()
+                            v.text("rc", "${tbl.row_count}", count_st)
+                            v.button_styled("open_tab", "+", plus_st, .OpenTableNewTab(idx))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sidebar footer actions for active table
+        if tab.active_table is .Some(_) {
+            let foot_st = v.style(ui.Style {
+                bg: .Some(bg_input())
+                border_w: 1.0
+                border: .Some(border_subtle())
+                pad: ui.Insets.all(8.0)
+            })
+            v.row("sb_footer", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: foot_st }) { mut v =>
+                let tr_st = make_secondary_btn_style(mut v)
+                let dr_st = make_danger_btn_style(mut v)
+                v.button_styled("trunc_btn", "Truncate", tr_st, .OpenConfirmTruncateTable)
+                v.button_styled("drop_btn", "Drop Table", dr_st, .OpenConfirmDropTable)
+            }
+        }
+    }
+}
+
+priv fn draw_main_panel(tab: TabSession, mut v: ui.View<Msg>) {
+    let .Some(tbl) = tab.active_table else {
+        let empty_st = v.style(ui.Style {
+            bg: .Some(bg_root())
+            pad: ui.Insets.all(32.0)
+        })
+        let h_st = v.style(ui.Style { color: .Some(text_white()), font: ui.Font.sized(16.0, ui.FACE_BOLD) })
+        let p_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        v.col("ws_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0, style: empty_st }) { mut v =>
+            v.text("eh", "Select a table from the sidebar", h_st)
+            v.text("ep", "Click a table to view it here, or double-click / press '+' to open it in a new tab.", p_st)
+        }
+        return
+    }
+
+    let header_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let tbl_title_st = v.style(ui.Style {
+        color: .Some(text_white())
+        font: ui.Font.sized(13.0, ui.FACE_BOLD)
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bg_input())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 4.0
+        pad: ui.Insets.xy(7.0, 2.0)
+        color: .Some(text_muted())
+        font: ui.Font.sized(10.0, ui.FACE_MONO)
+    })
+
+    v.col("workspace_main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Table Navigation Header
+        v.row("ws_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, style: header_st }) { mut v =>
+            v.text("tbl_title", "${tbl.schema}.${tbl.name}", tbl_title_st)
+            v.text("tbl_rows", "${tbl.row_count} rows", pill_st)
+            v.text("tbl_size", tbl.total_size, pill_st)
+            v.space()
+
+            // Sub-tab switcher
+            let tab_wrap_st = v.style(ui.Style {
+                bg: .Some(bg_input())
+                border_w: 1.0
+                border: .Some(border_main())
+                radius: 6.0
+                pad: ui.Insets.all(3.0)
+            })
+            v.row("subtabs", ui.Box { w: .Hug, h: .Hug, gap: 3.0, style: tab_wrap_st }) { mut v =>
+                draw_subtab_btn("st_data", "Data (${tab.table_data.row_count})", tab.sub_tab is .Data, .SelectSubTab(.Data), mut v)
+                draw_subtab_btn("st_struct", "Structure (${tab.structure.len()})", tab.sub_tab is .Structure, .SelectSubTab(.Structure), mut v)
+                draw_subtab_btn("st_idx", "Indexes (${tab.indexes.len()})", tab.sub_tab is .Indexes, .SelectSubTab(.Indexes), mut v)
+                draw_subtab_btn("st_fk", "FKs (${tab.foreign_keys.len()})", tab.sub_tab is .ForeignKeys, .SelectSubTab(.ForeignKeys), mut v)
+                draw_subtab_btn("st_sql", "SQL Console", tab.sub_tab is .SqlConsole, .SelectSubTab(.SqlConsole), mut v)
+            }
+        }
+
+        // Inline status banner
+        if tab.status_msg.len() > 0u64 {
+            let bg = if tab.status_is_err { bg_danger_dark() } else { accent_green_dark() }
+            let fg = if tab.status_is_err { text_danger_light() } else { accent_green() }
+            let st_ban = v.style(ui.Style {
+                bg: .Some(bg)
+                border_w: 1.0
+                border: .Some(if tab.status_is_err { accent_red() } else { accent_green_mid() })
+                pad: ui.Insets.xy(14.0, 6.0)
+                color: .Some(fg)
+                font: ui.Font.sized(11.0, ui.FACE_MONO)
+            })
+            v.text("ws_status", tab.status_msg, st_ban)
+        }
+
+        // Active sub-tab body
+        match tab.sub_tab {
+            .Data => draw_data_tab(tab, mut v)
+            .Structure => draw_structure_tab(tab, mut v)
+            .Indexes => draw_indexes_tab(tab, mut v)
+            .ForeignKeys => draw_foreign_keys_tab(tab, mut v)
+            .SqlConsole => draw_sql_console_tab(tab, mut v)
+        }
+    }
+}
+
+priv fn draw_subtab_btn(key: str, label: str, active: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { accent_green_dark() } else { ui.Color.clear() })
+        hover_bg: .Some(bg_hover())
+        radius: 4.0
+        pad: ui.Insets.xy(9.0, 4.0)
+        color: .Some(if active { accent_green() } else { text_muted() })
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn draw_data_tab(tab: TabSession, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(bg_input())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(text_dim()), font: ui.Font.sized(9.0, ui.FACE_BOLD) })
+
+    // Filter / Query bar
+    v.col("query_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: bar_st }) { mut v =>
+        v.row("qb_row1", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.col("qb_where", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("wl", "WHERE", lbl_st)
+                let id = v.scope_id().child("w_in")
+                v.text_field("w_in", "e.g. id > 10", tab.where_field, .{ h: .Fixed { pt: 30.0 }, style: make_mono_input_style(mut v, id) }, |move c| Msg.WhereChange(move c))
+            }
+            v.col("qb_sel", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("sl", "SELECT", lbl_st)
+                let id = v.scope_id().child("s_in")
+                v.text_field("s_in", "*", tab.select_field, .{ h: .Fixed { pt: 30.0 }, style: make_mono_input_style(mut v, id) }, |move c| Msg.SelectChange(move c))
+            }
+            v.col("qb_ord", ui.Box { w: .Fixed { pt: 160.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("ol", "ORDER BY", lbl_st)
+                let id = v.scope_id().child("o_in")
+                v.text_field("o_in", "id DESC", tab.order_field, .{ h: .Fixed { pt: 30.0 }, style: make_mono_input_style(mut v, id) }, |move c| Msg.OrderChange(move c))
+            }
+            v.col("qb_lim", ui.Box { w: .Fixed { pt: 70.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("ll", "LIMIT", lbl_st)
+                let id = v.scope_id().child("l_in")
+                v.text_field("l_in", "50", tab.limit_field, .{ h: .Fixed { pt: 30.0 }, style: make_mono_input_style(mut v, id) }, |move c| Msg.LimitChange(move c))
+            }
+            v.col("qb_off", ui.Box { w: .Fixed { pt: 70.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("fl", "OFFSET", lbl_st)
+                let id = v.scope_id().child("f_in")
+                v.text_field("f_in", "0", tab.offset_field, .{ h: .Fixed { pt: 30.0 }, style: make_mono_input_style(mut v, id) }, |move c| Msg.OffsetChange(move c))
+            }
+        }
+
+        // Toolbar: Find / Reset / Pagination / View Mode / Insert Row
+        v.row("qb_row2", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.button_styled("find_btn", "Find", make_primary_btn_style(mut v, false), .RunFilterQuery)
+            v.button_styled("reset_btn", "Reset", make_secondary_btn_style(mut v), .ResetFilters)
+            v.button_styled("prev_btn", "< Prev", make_secondary_btn_style(mut v), .PrevPage)
+            v.button_styled("next_btn", "Next >", make_secondary_btn_style(mut v), .NextPage)
+            v.space()
+            draw_subtab_btn("vm_tbl", "Table", tab.view_mode is .Table, .SelectViewMode(.Table), mut v)
+            draw_subtab_btn("vm_json", "JSON", tab.view_mode is .Json, .SelectViewMode(.Json), mut v)
+            draw_subtab_btn("vm_card", "Cards", tab.view_mode is .Cards, .SelectViewMode(.Cards), mut v)
+            v.button_styled("ins_row_btn", "+ Insert Row", make_dark_green_btn_style(mut v), .OpenInsertRow)
+        }
+    }
+
+    // Data error banner
+    if tab.table_data.error.len() > 0u64 {
+        let err_st = v.style(ui.Style {
+            bg: .Some(bg_danger_dark())
+            border_w: 1.0
+            border: .Some(accent_red())
+            pad: ui.Insets.xy(14.0, 10.0)
+            color: .Some(text_danger_light())
+            font: ui.Font.sized(11.0, ui.FACE_MONO)
+        })
+        v.text("data_err", "Query Error: ${tab.table_data.error}", err_st)
+        return
+    }
+
+    // View body
+    match tab.view_mode {
+        .Table => draw_table_grid(tab.table_data, tab.selected_row, true, mut v)
+        .Json => draw_json_view(tab.table_data, mut v)
+        .Cards => draw_cards_view(tab.table_data, mut v)
+    }
+}
+
+priv fn draw_table_grid(res: QueryResult, selected_row: Option<u64>, allow_edit: bool, mut v: ui.View<Msg>) {
+    if res.columns.len() == 0u64 {
+        let em_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.all(24.0) })
+        v.text("grid_empty", "No rows or columns returned.", em_st)
+        return
+    }
+    let max_cols: u64 = if res.columns.len() > 8u64 { 8u64 } else { res.columns.len() }
+    let hdr_row_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_main())
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let hdr_cell_st = v.style(ui.Style {
+        color: .Some(accent_green())
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+    })
+    let act_hdr_st = v.style(ui.Style {
+        color: .Some(text_muted())
+        font: ui.Font.sized(10.0, ui.FACE_BOLD)
+    })
+
+    // Header row
+    v.row("grid_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, style: hdr_row_st }) { mut v =>
+        for ci in 0u64..max_cols {
+            let cname = res.columns.get_cloned(ci) ?? ""
+            v.text_box("hc_$ci", truncate_text(cname, 18u64), .Fill, .Hug, hdr_cell_st)
+        }
+        if allow_edit {
+            v.text_box("hc_act", "ACTIONS", .Fixed { pt: 92.0 }, .Hug, act_hdr_st)
+        }
+    }
+
+    // Rows
+    v.scroll("grid_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("grid_rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+            for ri in 0u64..res.row_count {
+                let .Some(row) = res.rows.get_view(ri) else { continue }
+                let is_sel = match selected_row {
+                    .Some(sr) => sr == ri
+                    .None => false
+                }
+                let rbg = if is_sel { bg_hover() } else if ri % 2u64 == 0u64 { bg_root() } else { bg_card_alt() }
+                let r_st = v.style(ui.Style {
+                    bg: .Some(rbg)
+                    hover_bg: .Some(bg_hover())
+                    border_w: 1.0
+                    border: .Some(border_subtle())
+                    pad: ui.Insets.xy(8.0, 5.0)
+                })
+                let val_st = v.style(ui.Style {
+                    color: .Some(text_primary())
+                    font: ui.Font.sized(11.0, ui.FACE_MONO)
+                })
+                let null_st = v.style(ui.Style {
+                    color: .Some(text_dim())
+                    font: ui.Font.sized(10.0, ui.FACE_MONO)
+                })
+                let ed_st = v.style(ui.Style {
+                    bg: .Some(bg_card())
+                    hover_bg: .Some(border_main())
+                    radius: 4.0
+                    pad: ui.Insets.xy(6.0, 2.0)
+                    color: .Some(accent_blue())
+                    font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                })
+                let del_st = v.style(ui.Style {
+                    bg: .Some(bg_card())
+                    hover_bg: .Some(bg_danger_dark())
+                    radius: 4.0
+                    pad: ui.Insets.xy(6.0, 2.0)
+                    color: .Some(accent_red())
+                    font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                })
+                v.row_ix(ri, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, style: r_st }) { mut v =>
+                    for ci in 0u64..max_cols {
+                        let cell: Option<str> = match row.get_cloned(ci) {
+                            .Some(opt) => opt
+                            .None => .None
+                        }
+                        match cell {
+                            .Some(txt) => v.text_box("c_$ci", truncate_text(txt, 24u64), .Fill, .Hug, val_st)
+                            .None => v.text_box("c_$ci", "NULL", .Fill, .Hug, null_st)
+                        }
+                    }
+                    if allow_edit {
+                        v.row("row_acts", ui.Box { w: .Fixed { pt: 92.0 }, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.button_styled("ed_r", "Edit", ed_st, .OpenEditRow(ri))
+                            v.button_styled("dl_r", "Del", del_st, .OpenConfirmDeleteRow(ri))
+                        }
+                    }
+                }
+            }
+            if res.row_count == 0u64 {
+                let no_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.all(24.0) })
+                v.text("grid_zero", "Table returned 0 rows for this query.", no_st)
+            }
+        }
+    }
+}
+
+priv fn draw_json_view(res: QueryResult, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let head_st = v.style(ui.Style { color: .Some(accent_green()), font: ui.Font.sized(10.0, ui.FACE_BOLD) })
+    let json_st = v.style(ui.Style { color: .Some(text_primary()), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+
+    v.scroll("json_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.col("json_list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            for ri in 0u64..res.row_count {
+                let .Some(row) = res.rows.get_view(ri) else { continue }
+                let jtext = format_row_json(res.columns, row.clone())
+                v.col_ix(ri, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                    v.row("jh", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("jidx", "DOCUMENT #${ri + 1u64}", head_st)
+                        v.space()
+                        v.button_styled("jed", "Edit", make_secondary_btn_style(mut v), .OpenEditRow(ri))
+                        v.button_styled("jdl", "Delete", make_danger_btn_style(mut v), .OpenConfirmDeleteRow(ri))
+                    }
+                    v.text("jbody", jtext, json_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_cards_view(res: QueryResult, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let k_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let v_st = v.style(ui.Style { color: .Some(text_white()), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+
+    v.scroll("cards_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.col("cards_list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            for ri in 0u64..res.row_count {
+                let .Some(row) = res.rows.get_view(ri) else { continue }
+                v.col_ix(ri, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: card_st }) { mut v =>
+                    v.row("ch", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        let title_st = v.style(ui.Style { color: .Some(accent_green()), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+                        v.text("cidx", "RECORD #${ri + 1u64}", title_st)
+                        v.space()
+                        v.button_styled("ced", "Edit", make_secondary_btn_style(mut v), .OpenEditRow(ri))
+                        v.button_styled("cdl", "Delete", make_danger_btn_style(mut v), .OpenConfirmDeleteRow(ri))
+                    }
+                    for ci in 0u64..res.columns.len() {
+                        let cname = res.columns.get_cloned(ci) ?? ""
+                        let val_txt = match row.get_cloned(ci) {
+                            .Some(.Some(s)) => s
+                            _ => "NULL"
+                        }
+                        v.row_ix(ci, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                            v.text_box("ck", cname, .Fixed { pt: 160.0 }, .Hug, k_st)
+                            v.text_box("cv", truncate_text(val_txt, 80u64), .Fill, .Hug, v_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_structure_tab(tab: TabSession, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { bg: .Some(bg_card()), border_w: 1.0, border: .Some(border_main()), pad: ui.Insets.xy(12.0, 8.0) })
+    let htxt_st = v.style(ui.Style { color: .Some(accent_green()), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let row_st = v.style(ui.Style { border_w: 1.0, border: .Some(border_subtle()), pad: ui.Insets.xy(12.0, 7.0) })
+    let txt_st = v.style(ui.Style { color: .Some(text_primary()), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let pk_st = v.style(ui.Style { bg: .Some(accent_amber().with_alpha(0.2)), border_w: 1.0, border: .Some(accent_amber()), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0), color: .Some(accent_amber()), font: ui.Font.sized(9.0, ui.FACE_BOLD) })
+
+    v.row("str_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: hdr_st }) { mut v =>
+        v.text_box("sh_col", "COLUMN", .Fill, .Hug, htxt_st)
+        v.text_box("sh_type", "TYPE", .Fill, .Hug, htxt_st)
+        v.text_box("sh_null", "NULLABLE", .Fixed { pt: 90.0 }, .Hug, htxt_st)
+        v.text_box("sh_def", "DEFAULT", .Fill, .Hug, htxt_st)
+    }
+    v.scroll("str_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("str_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+            for i in 0u64..tab.structure.len() {
+                let .Some(c) = tab.structure.get_view(i) else { continue }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                    v.row("sc_name", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("cn", c.name, txt_st)
+                        if c.is_primary_key { v.text("pk", "PK", pk_st) }
+                    }
+                    v.text_box("sc_type", c.data_type, .Fill, .Hug, txt_st)
+                    v.text_box("sc_null", if c.nullable { "YES" } else { "NO" }, .Fixed { pt: 90.0 }, .Hug, txt_st)
+                    v.text_box("sc_def", c.default_value ?? "-", .Fill, .Hug, txt_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_indexes_tab(tab: TabSession, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { bg: .Some(bg_card()), border_w: 1.0, border: .Some(border_main()), pad: ui.Insets.xy(12.0, 8.0) })
+    let htxt_st = v.style(ui.Style { color: .Some(accent_green()), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let row_st = v.style(ui.Style { border_w: 1.0, border: .Some(border_subtle()), pad: ui.Insets.xy(12.0, 7.0) })
+    let txt_st = v.style(ui.Style { color: .Some(text_primary()), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+
+    v.row("idx_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: hdr_st }) { mut v =>
+        v.text_box("ih_n", "INDEX NAME", .Fill, .Hug, htxt_st)
+        v.text_box("ih_c", "COLUMNS", .Fill, .Hug, htxt_st)
+        v.text_box("ih_f", "FLAGS", .Fixed { pt: 140.0 }, .Hug, htxt_st)
+    }
+    v.scroll("idx_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("idx_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+            for i in 0u64..tab.indexes.len() {
+                let .Some(ix) = tab.indexes.get_view(i) else { continue }
+                let flags = if ix.is_primary { "PRIMARY UNIQUE" } else if ix.is_unique { "UNIQUE" } else { "INDEX" }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: row_st }) { mut v =>
+                    v.text_box("in", ix.name, .Fill, .Hug, txt_st)
+                    v.text_box("ic", ix.columns, .Fill, .Hug, txt_st)
+                    v.text_box("if", flags, .Fixed { pt: 140.0 }, .Hug, txt_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_foreign_keys_tab(tab: TabSession, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { bg: .Some(bg_card()), border_w: 1.0, border: .Some(border_main()), pad: ui.Insets.xy(12.0, 8.0) })
+    let htxt_st = v.style(ui.Style { color: .Some(accent_green()), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let row_st = v.style(ui.Style { border_w: 1.0, border: .Some(border_subtle()), pad: ui.Insets.xy(12.0, 7.0) })
+    let txt_st = v.style(ui.Style { color: .Some(text_primary()), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+
+    v.row("fk_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: hdr_st }) { mut v =>
+        v.text_box("fh_n", "CONSTRAINT", .Fill, .Hug, htxt_st)
+        v.text_box("fh_c", "COLUMN", .Fill, .Hug, htxt_st)
+        v.text_box("fh_r", "REFERENCES", .Fill, .Hug, htxt_st)
+    }
+    v.scroll("fk_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("fk_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+            for i in 0u64..tab.foreign_keys.len() {
+                let .Some(fk) = tab.foreign_keys.get_view(i) else { continue }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: row_st }) { mut v =>
+                    v.text_box("fn", fk.constraint_name, .Fill, .Hug, txt_st)
+                    v.text_box("fc", fk.column_name, .Fill, .Hug, txt_st)
+                    v.text_box("fr", "${fk.foreign_table}.${fk.foreign_column_name}", .Fill, .Hug, txt_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sql_console_tab(tab: TabSession, mut v: ui.View<Msg>) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg_input())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        pad: ui.Insets.all(12.0)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(10.0, ui.FACE_BOLD) })
+    let stat_st = v.style(ui.Style { color: .Some(accent_green()), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+
+    v.col("sql_console", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("sql_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: box_st }) { mut v =>
+            v.text("sql_lbl", "SQL QUERY", lbl_st)
+            let id = v.scope_id().child("sql_in")
+            v.text_field("sql_in", "SELECT * FROM public.users LIMIT 25;", tab.sql_field, .{ h: .Fixed { pt: 40.0 }, style: make_mono_input_style(mut v, id) }, |move c| Msg.SqlChange(move c))
+            v.row("sql_acts", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.button_styled("run_sql_btn", "Run Query", make_primary_btn_style(mut v, false), .RunRawSql)
+                if tab.sql_result.query.len() > 0u64 && tab.sql_result.error.len() == 0u64 {
+                    v.text("sql_stats", "${tab.sql_result.row_count} rows • ${tab.sql_result.rows_affected} affected • ${tab.sql_result.execution_time_ms}ms", stat_st)
+                }
+            }
+        }
+        if tab.sql_result.error.len() > 0u64 {
+            let err_st = v.style(ui.Style {
+                bg: .Some(bg_danger_dark())
+                border_w: 1.0
+                border: .Some(accent_red())
+                pad: ui.Insets.all(12.0)
+                color: .Some(text_danger_light())
+                font: ui.Font.sized(11.0, ui.FACE_MONO)
+            })
+            v.text("sql_err", tab.sql_result.error, err_st)
+        } else {
+            draw_table_grid(tab.sql_result, .None, false, mut v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlay Modals
+// ---------------------------------------------------------------------------
+
+pub fn draw_modals(s: AppState, mut v: ui.View<Msg>) {
+    if s.edit_conn_modal.open {
+        draw_edit_conn_modal(s.edit_conn_modal, mut v)
+    } else if s.row_modal.open {
+        draw_row_modal(s.row_modal, mut v)
+    } else if s.confirm_modal.open {
+        draw_confirm_modal(s.confirm_modal, mut v)
+    } else if s.rename_tab_modal.open {
+        draw_rename_tab_modal(s.rename_tab_modal, mut v)
+    } else if s.transfer_modal.open {
+        draw_transfer_modal(s.transfer_modal, s.saved_connections, mut v)
+    }
+}
+
+priv fn modal_backdrop_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(backdrop_dark())
+        overlay: true
+        blocks_input: true
+    })
+}
+
+priv fn modal_card_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_card())
+        border_w: 1.0
+        border: .Some(border_main())
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.all(20.0)
+    })
+}
+
+priv fn draw_edit_conn_modal(m: EditConnModal, mut v: ui.View<Msg>) {
+    let back_st = modal_backdrop_style(mut v)
+    let card_st = modal_card_style(mut v)
+    let h_st = v.style(ui.Style { color: .Some(text_white()), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+    let lbl_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(10.0, ui.FACE_BOLD) })
+
+    v.col("edit_conn_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: back_st }) { mut v =>
+        v.col("edit_conn_card", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("et", "Edit Saved Connection", h_st)
+            v.text("enl", "CONNECTION NAME", lbl_st)
+            let nid = v.scope_id().child("ec_name")
+            v.text_field("ec_name", "Name", m.name_field, .{ h: .Fixed { pt: 34.0 }, style: make_input_style(mut v, nid) }, |move c| Msg.EditConnNameChange(move c))
+
+            v.text("etl", "ENVIRONMENT TAG", lbl_st)
+            v.row("ec_tags", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0u64..4u64 {
+                    let tid = PRESET_TAGS[i]
+                    let tcol = color_from_hex(tag_default_hex(tid))
+                    let sel = m.tag == tid
+                    let tst = v.style(ui.Style {
+                        bg: .Some(if sel { tcol.with_alpha(0.18) } else { bg_input() })
+                        border_w: 1.0
+                        border: .Some(if sel { tcol } else { border_main() })
+                        radius: 4.0
+                        pad: ui.Insets.xy(8.0, 4.0)
+                        color: .Some(if sel { tcol } else { text_muted() })
+                        font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                    })
+                    v.button_styled("ect_$tid", PRESET_TAG_LABELS[i], tst, .EditConnSelectTag(tid))
+                }
+            }
+
+            v.text("ecl", "COLOR BADGE", lbl_st)
+            v.row("ec_cols", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0u64..7u64 {
+                    let hex = PRESET_COLOR_HEX[i]
+                    let c = color_from_hex(hex)
+                    let active = std.text.lower(m.color_hex) == hex
+                    let cst = v.style(ui.Style {
+                        bg: .Some(c)
+                        radius: 10.0
+                        corners: .Circle
+                        border_w: if active { 2.0 } else { 0.0 }
+                        border: .Some(text_white())
+                    })
+                    v.button_box("ecc_$i", "", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }, cst, .EditConnSelectColor(hex))
+                }
+            }
+
+            v.text("eul", "CONNECTION URI", lbl_st)
+            let uid = v.scope_id().child("ec_uri")
+            v.text_field("ec_uri", "postgresql://...", m.uri_field, .{ h: .Fixed { pt: 36.0 }, style: make_mono_input_style(mut v, uid) }, |move c| Msg.EditConnUriChange(move c))
+
+            v.row("ec_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                v.button_styled("ec_cancel", "Cancel", make_secondary_btn_style(mut v), .CancelEditConn)
+                v.button_styled("ec_save", "Save Changes", make_primary_btn_style(mut v, false), .SaveEditConn)
+            }
+        }
+    }
+}
+
+priv fn draw_row_modal(m: RowModalState, mut v: ui.View<Msg>) {
+    let back_st = modal_backdrop_style(mut v)
+    let card_st = modal_card_style(mut v)
+    let h_st = v.style(ui.Style { color: .Some(text_white()), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+    let lbl_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(10.0, ui.FACE_BOLD) })
+
+    v.col("row_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: back_st }) { mut v =>
+        v.col("row_card", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, max_h: 640.0, gap: 10.0, style: card_st }) { mut v =>
+            v.text("rt", if m.is_edit { "Edit Row #${m.row_index + 1u64}" } else { "Insert New Row" }, h_st)
+            v.scroll("row_fields_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 440.0 }) { mut v =>
+                v.col("row_fields", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    for i in 0u64..m.col_names.len() {
+                        let cn = m.col_names.get_cloned(i) ?? ""
+                        let ct = m.col_types.get_cloned(i) ?? "text"
+                        let is_pk = m.col_is_pk.get_cloned(i) ?? false
+                        let .Some(tf) = m.fields.get_view(i) else { continue }
+                        let pk_tag = if is_pk { " [PK]" } else { "" }
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                            v.text("flbl", "$cn ($ct)$pk_tag", lbl_st)
+                            let fid = v.scope_id().child("rf_in")
+                            v.text_field("rf_in", cn, tf, .{ h: .Fixed { pt: 32.0 }, style: make_mono_input_style(mut v, fid) }, |move c| Msg.RowModalFieldChange { idx: i, change: move c })
+                        }
+                    }
+                }
+            }
+            if m.error_msg.len() > 0u64 {
+                let err_st = v.style(ui.Style { bg: .Some(bg_danger_dark()), border_w: 1.0, border: .Some(accent_red()), radius: 6.0, pad: ui.Insets.all(8.0), color: .Some(text_danger_light()), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+                v.text("rm_err", m.error_msg, err_st)
+            }
+            v.row("rm_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                v.button_styled("rm_cancel", "Cancel", make_secondary_btn_style(mut v), .CancelRowModal)
+                v.button_styled("rm_save", if m.is_edit { "Update Row" } else { "Insert Row" }, make_primary_btn_style(mut v, false), .SaveRowModal)
+            }
+        }
+    }
+}
+
+priv fn draw_confirm_modal(m: ConfirmModalState, mut v: ui.View<Msg>) {
+    let back_st = modal_backdrop_style(mut v)
+    let card_st = modal_card_style(mut v)
+    let h_st = v.style(ui.Style { color: .Some(text_white()), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+    let p_st = v.style(ui.Style { color: .Some(text_primary()), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let (title, body) = match m.kind {
+        .DropTable => ("Confirm Drop Table", "DROP TABLE ${m.target_name} CASCADE? This cannot be undone.")
+        .TruncateTable => ("Confirm Truncate Table", "TRUNCATE TABLE ${m.target_name} CASCADE? All rows will be removed.")
+        .DeleteRow => ("Confirm Delete Row", "Delete row #${m.row_index + 1u64} from ${m.target_name}?")
+    }
+
+    v.col("confirm_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: back_st }) { mut v =>
+        v.col("confirm_card", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+            v.text("ct", title, h_st)
+            v.text("cb", body, p_st)
+            v.row("cf_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                v.button_styled("cf_cancel", "Cancel", make_secondary_btn_style(mut v), .CancelConfirmModal)
+                v.button_styled("cf_ok", "Confirm", make_danger_btn_style(mut v), .ExecuteConfirmModal)
+            }
+        }
+    }
+}
+
+priv fn draw_rename_tab_modal(m: RenameTabModal, mut v: ui.View<Msg>) {
+    let back_st = modal_backdrop_style(mut v)
+    let card_st = modal_card_style(mut v)
+    let h_st = v.style(ui.Style { color: .Some(text_white()), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+
+    v.col("ren_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: back_st }) { mut v =>
+        v.col("ren_card", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("rnt", "Rename Tab", h_st)
+            let id = v.scope_id().child("rn_in")
+            v.text_field("rn_in", "Tab name", m.title_field, .{ h: .Fixed { pt: 34.0 }, style: make_input_style(mut v, id) }, |move c| Msg.RenameTabFieldChange(move c))
+            v.row("rn_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                v.button_styled("rn_cancel", "Cancel", make_secondary_btn_style(mut v), .CancelRenameTab)
+                v.button_styled("rn_save", "Save", make_primary_btn_style(mut v, false), .CommitRenameTab)
+            }
+        }
+    }
+}
+
+priv fn draw_transfer_modal(m: TransferModalState, saved: Vec<SavedConnection>, mut v: ui.View<Msg>) {
+    let back_st = modal_backdrop_style(mut v)
+    let card_st = modal_card_style(mut v)
+    let h_st = v.style(ui.Style { color: .Some(text_white()), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+    let lbl_st = v.style(ui.Style { color: .Some(text_muted()), font: ui.Font.sized(10.0, ui.FACE_BOLD) })
+
+    v.col("tr_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: back_st }) { mut v =>
+        v.col("tr_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("trt", "Database Dump & Sync", h_st)
+
+            v.text("ts_l", "SOURCE URI", lbl_st)
+            let sid = v.scope_id().child("ts_in")
+            v.text_field("ts_in", "postgresql://source...", m.source_field, .{ h: .Fixed { pt: 32.0 }, style: make_mono_input_style(mut v, sid) }, |move c| Msg.TransferSourceChange(move c))
+            if saved.len() > 0u64 {
+                v.row("ts_picks", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    let lim: u64 = if saved.len() > 4u64 { 4u64 } else { saved.len() }
+                    for i in 0u64..lim {
+                        if saved.get_view(i) is .Some(c) {
+                            v.button_styled("tsp_$i", truncate_text(c.name, 14u64), make_secondary_btn_style(mut v), .TransferPickSourceSaved(i))
+                        }
+                    }
+                }
+            }
+
+            v.text("tt_l", "TARGET URI", lbl_st)
+            let tid = v.scope_id().child("tt_in")
+            v.text_field("tt_in", "postgresql://target...", m.target_field, .{ h: .Fixed { pt: 32.0 }, style: make_mono_input_style(mut v, tid) }, |move c| Msg.TransferTargetChange(move c))
+            if saved.len() > 0u64 {
+                v.row("tt_picks", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    let lim: u64 = if saved.len() > 4u64 { 4u64 } else { saved.len() }
+                    for i in 0u64..lim {
+                        if saved.get_view(i) is .Some(c) {
+                            v.button_styled("ttp_$i", truncate_text(c.name, 14u64), make_secondary_btn_style(mut v), .TransferPickTargetSaved(i))
+                        }
+                    }
+                }
+            }
+
+            v.row("tr_meta_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.col("tr_sch", ui.Box { w: .Fixed { pt: 130.0 }, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("tschl", "SCHEMA", lbl_st)
+                    let scid = v.scope_id().child("tsch_in")
+                    v.text_field("tsch_in", "public", m.schema_field, .{ h: .Fixed { pt: 32.0 }, style: make_mono_input_style(mut v, scid) }, |move c| Msg.TransferSchemaChange(move c))
+                }
+                v.col("tr_tbls", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("ttbll", "TABLES (comma-separated)", lbl_st)
+                    let tbid = v.scope_id().child("ttbl_in")
+                    v.text_field("ttbl_in", "users, orders", m.tables_field, .{ h: .Fixed { pt: 32.0 }, style: make_mono_input_style(mut v, tbid) }, |move c| Msg.TransferTablesChange(move c))
+                }
+            }
+
+            v.row("tr_mode_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                draw_subtab_btn("tm_app", "Append", m.mode is .Append, .TransferSetMode(.Append), mut v)
+                draw_subtab_btn("tm_rep", "Full Replace", m.mode is .FullReplace, .TransferSetMode(.FullReplace), mut v)
+                draw_subtab_btn("tm_syn", "Sync", m.mode is .SyncUpsert, .TransferSetMode(.SyncUpsert), mut v)
+                v.space()
+                let fk_lbl = if m.disable_fk { "FK Bypass: ON" } else { "FK Bypass: OFF" }
+                v.button_styled("tm_fk", fk_lbl, make_secondary_btn_style(mut v), .TransferToggleFk)
+            }
+
+            if m.status_msg.len() > 0u64 {
+                let st_col = if m.is_err { bg_danger_dark() } else { accent_green_dark() }
+                let fg_col = if m.is_err { text_danger_light() } else { accent_green() }
+                let mst = v.style(ui.Style { bg: .Some(st_col), border_w: 1.0, border: .Some(if m.is_err { accent_red() } else { accent_green_mid() }), radius: 6.0, pad: ui.Insets.all(8.0), color: .Some(fg_col), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+                v.text("tr_status", m.status_msg, mst)
+            }
+
+            v.row("tr_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                v.button_styled("tr_close", "Close", make_secondary_btn_style(mut v), .CloseTransferModal)
+                v.button_styled("tr_run", "Run Transfer", make_primary_btn_style(mut v, false), .ExecuteTransfer)
+            }
+        }
+    }
+}

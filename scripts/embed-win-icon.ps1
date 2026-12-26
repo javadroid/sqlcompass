@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$ExePath,
-    [string]$IconPath = "E:\AAAAA\Portfolio\sqlcompass\build\icon.ico"
+    [string]$IconPath = (Join-Path $PSScriptRoot "..\build\icon.ico")
 )
 
 Set-StrictMode -Version Latest

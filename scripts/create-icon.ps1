@@ -1,5 +1,5 @@
 param(
-    [string]$OutputDir = "E:\AAAAA\Portfolio\sqlcompass\build"
+    [string]$OutputDir = (Join-Path $PSScriptRoot "..\build")
 )
 
 if (!(Test-Path $OutputDir)) {
